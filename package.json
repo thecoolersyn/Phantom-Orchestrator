@@ -1,0 +1,53 @@
+{
+  "name": "opencode-phantom-orchestrator",
+  "version": "0.1.0",
+  "description": "Model-directed multi-agent orchestration plugin for OpenCode",
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./rpc": "./src/rpc.ts",
+    "./tui": "./src/tui.tsx"
+  },
+  "files": [
+    "src",
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "build": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@opencode/plugin": "2.4.3"
+  },
+  "peerDependencies": {
+    "@opencode/client": "^2.4.3",
+    "@opentui/core": ">=0.8.0",
+    "@opentui/solid": ">=0.8.0",
+    "solid-js": ">=1.9.0"
+  },
+  "peerDependenciesMeta": {
+    "@opentui/core": {
+      "optional": true
+    },
+    "@opentui/solid": {
+      "optional": true
+    },
+    "solid-js": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@opencode/client": "2.4.3",
+    "@opentui/core": "^0.8.4",
+    "@opentui/solid": "^0.8.4",
+    "@types/node": "^22.15.0",
+    "solid-js": "^1.9.20",
+    "typescript": "^5.8.3",
+    "vitest": "^3.1.2"
+  }
+}
