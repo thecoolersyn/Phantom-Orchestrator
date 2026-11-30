@@ -1,10 +1,65 @@
 import type { BudgetState, ModelRef, PhantomConfig, UsageRecord, UsageTotals } from "../core/types.js"
 import { uuid } from "../utils/id.js"
 import type { AnyHistoryStore } from "../storage/database.js"
+import { registerQuotaSource } from "../routing/free-tier-detector.js"
 import { CostCalculator } from "./cost-calculator.js"
 
 function emptyTotals(): UsageTotals {
   return { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0, total: 0, reportedCost: 0, estimatedCost: 0, requests: 0 }
+}
+
+interface SessionTotalBaseline {
+  input: number
+  output: number
+  reasoning: number
+  cacheRead: number
+  cacheWrite: number
+  total: number
+  reportedCost: number
+}
+
+function emptyBaseline(): SessionTotalBaseline {
+  return { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0, total: 0, reportedCost: 0 }
+}
+
+const TOKEN_FIELDS = ["input", "output", "reasoning", "cacheRead", "cacheWrite"] as const
+type TokenField = (typeof TOKEN_FIELDS)[number]
+type TokenFields = Record<TokenField, number>
+
+/** Reconcile a cumulative snapshot into a single positive delta. */
+function reconcileSnapshot(
+  previous: SessionTotalBaseline | undefined,
+  current: SessionTotalBaseline,
+): { fields: TokenFields; total: number } | undefined {
+  // The cumulative total is authoritative. A decreasing/out-of-order snapshot
+  // is a regression: skip it *before* the caller commits the new baseline.
+  const totalDelta = current.total - (previous?.total ?? 0)
+  if (!Number.isFinite(totalDelta) || totalDelta <= 0) return undefined
+
+  const raw = {} as TokenFields
+  let positiveSum = 0
+  let reset = false
+  for (const field of TOKEN_FIELDS) {
+    const value = current[field] - (previous?.[field] ?? 0)
+    raw[field] = value
+    if (value < 0) reset = true
+    else if (value > 0) positiveSum += value
+  }
+  if (!reset && positiveSum === totalDelta) return { fields: raw, total: totalDelta }
+
+  // A per-field counter reset (or a field-sum/total mismatch) must not make us
+  // bill more than the authoritative total delta. Scale the positive field
+  // deltas so they add up to exactly that delta; if every field regressed,
+  // attribute the whole delta to output rather than dropping usage.
+  const fields = {} as TokenFields
+  if (positiveSum > 0) {
+    const scale = totalDelta / positiveSum
+    for (const field of TOKEN_FIELDS) fields[field] = Math.max(0, raw[field]) * scale
+  } else {
+    for (const field of TOKEN_FIELDS) fields[field] = 0
+    fields.output = totalDelta
+  }
+  return { fields, total: totalDelta }
 }
 
 function add(totals: UsageTotals, record: UsageRecord): void {
@@ -53,13 +108,36 @@ export class TokenTracker {
   private records: UsageRecord[] = []
   private readonly seen = new Set<string>()
   private readonly sessionHasSteps = new Set<string>()
-  private readonly lastSessionTotal = new Map<string, { input: number; output: number; reasoning: number; cacheRead: number; cacheWrite: number; total: number }>()
+  private readonly lastSessionTotal = new Map<string, SessionTotalBaseline>()
 
   constructor(
     private readonly config: PhantomConfig,
     private readonly store: AnyHistoryStore,
     private readonly cost: CostCalculator,
-  ) {}
+  ) {
+    // Publish our spend-derived remainder so the router can consume it through
+    // its default quota callback. Keyed by the shared config object; see the
+    // wiring note in free-tier-detector.ts.
+    registerQuotaSource(config, (providerID) => this.remainingFreeQuotaUSD(providerID))
+  }
+
+  /**
+   * Remaining configured free quota for a provider, in USD. Never negative:
+   * zero means exhausted so FreeTierDetector requires approval. Returns
+   * undefined when the quota is unconfigured or tracking is off.
+   */
+  remainingFreeQuotaUSD(providerID: string): number | undefined {
+    if (!this.config.usage.tracking) return undefined
+    const quota = this.config.models.providers[providerID]?.freeQuotaUSD
+    if (typeof quota !== "number" || !Number.isFinite(quota) || quota <= 0) return undefined
+    let spent = 0
+    for (const record of this.records) {
+      if (record.providerID !== providerID) continue
+      const value = record.reportedCost ?? record.estimatedCost ?? 0
+      if (Number.isFinite(value) && value > 0) spent += value
+    }
+    return Math.max(0, quota - spent)
+  }
 
   async init(): Promise<void> {
     if (!this.config.usage.tracking) return
@@ -68,6 +146,18 @@ export class TokenTracker {
     for (const record of this.records) {
       if (record.requestID) this.seen.add(`${record.sessionID}/${record.requestID}`)
       if (record.kind === "step") this.sessionHasSteps.add(record.sessionID)
+      if (record.kind === "session-total") {
+        // Persisted session-total records hold deltas; replay them to restore the cumulative baseline.
+        const baseline = this.lastSessionTotal.get(record.sessionID) ?? emptyBaseline()
+        baseline.input += record.input
+        baseline.output += record.output
+        baseline.reasoning += record.reasoning
+        baseline.cacheRead += record.cacheRead
+        baseline.cacheWrite += record.cacheWrite
+        baseline.total += record.total
+        baseline.reportedCost += record.reportedCost ?? 0
+        this.lastSessionTotal.set(record.sessionID, baseline)
+      }
     }
   }
 
@@ -79,14 +169,19 @@ export class TokenTracker {
     input: StepUsageInput,
     kind: UsageRecord["kind"],
     requestID?: string,
+    explicitTotal?: number,
   ): UsageRecord {
     const cacheRead = Math.max(0, input.cacheRead ?? 0)
     const cacheWrite = Math.max(0, input.cacheWrite ?? 0)
     const reasoning = Math.max(0, input.reasoning ?? 0)
-    const total = Math.max(0, input.input) + Math.max(0, input.output) + reasoning + cacheRead + cacheWrite
+    // Reconciled session snapshots supply the authoritative total delta;
+    // ordinary steps derive it from their token fields.
+    const total = explicitTotal !== undefined && Number.isFinite(explicitTotal)
+      ? Math.max(0, explicitTotal)
+      : Math.max(0, input.input) + Math.max(0, input.output) + reasoning + cacheRead + cacheWrite
     const estimate = this.cost.calculate(
       input.model,
-      { input: input.input, output: input.output, cacheRead, cacheWrite },
+      { input: input.input, output: input.output, reasoning, cacheRead, cacheWrite },
       input.reportedCost,
       this.config,
     )
@@ -115,9 +210,10 @@ export class TokenTracker {
 
   async recordStep(input: StepUsageInput): Promise<UsageRecord | undefined> {
     if (!this.config.usage.tracking) return undefined
-    const key = `${input.sessionID}/${input.requestID}`
-    if (this.seen.has(key)) return undefined
-    this.seen.add(key)
+    // Only dedup when a requestID exists; otherwise every step is distinct.
+    const key = input.requestID ? `${input.sessionID}/${input.requestID}` : undefined
+    if (key && this.seen.has(key)) return undefined
+    if (key) this.seen.add(key)
     this.sessionHasSteps.add(input.sessionID)
     const record = this.build(input, "step", input.requestID)
     await this.persist(record)
@@ -127,36 +223,38 @@ export class TokenTracker {
   /** Session totals are cumulative; only use them when no step events arrived. */
   async recordSessionTotal(input: SessionUsageInput): Promise<UsageRecord | undefined> {
     if (!this.config.usage.tracking || this.sessionHasSteps.has(input.sessionID)) return undefined
-    const current = {
+    const current: SessionTotalBaseline = {
       input: Math.max(0, input.input),
       output: Math.max(0, input.output),
       reasoning: Math.max(0, input.reasoning ?? 0),
       cacheRead: Math.max(0, input.cacheRead ?? 0),
       cacheWrite: Math.max(0, input.cacheWrite ?? 0),
       total: 0,
+      reportedCost:
+        typeof input.reportedCost === "number" && Number.isFinite(input.reportedCost)
+          ? Math.max(0, input.reportedCost)
+          : 0,
     }
     current.total = current.input + current.output + current.reasoning + current.cacheRead + current.cacheWrite
     const previous = this.lastSessionTotal.get(input.sessionID)
+    const reconciled = reconcileSnapshot(previous, current)
+    // Regression: never commit a decreasing/out-of-order snapshot as baseline.
+    if (!reconciled) return undefined
     this.lastSessionTotal.set(input.sessionID, current)
-    const delta = {
-      input: current.input - (previous?.input ?? 0),
-      output: current.output - (previous?.output ?? 0),
-      reasoning: current.reasoning - (previous?.reasoning ?? 0),
-      cacheRead: current.cacheRead - (previous?.cacheRead ?? 0),
-      cacheWrite: current.cacheWrite - (previous?.cacheWrite ?? 0),
-    }
-    if (current.total <= (previous?.total ?? 0)) return undefined
+    // reportedCost is cumulative too: charge only the increase, never the whole total again.
+    const reportedCostDelta =
+      typeof input.reportedCost === "number" && Number.isFinite(input.reportedCost)
+        ? Math.max(0, current.reportedCost - (previous?.reportedCost ?? 0))
+        : undefined
     const record = this.build(
       {
         ...input,
-        ...delta,
-        input: delta.input,
-        output: delta.output,
-        reasoning: delta.reasoning,
-        cacheRead: delta.cacheRead,
-        cacheWrite: delta.cacheWrite,
+        ...reconciled.fields,
+        reportedCost: reportedCostDelta,
       },
       "session-total",
+      undefined,
+      reconciled.total,
     )
     await this.persist(record)
     return record

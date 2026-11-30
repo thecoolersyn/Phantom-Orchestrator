@@ -1,18 +1,75 @@
 import type { BillingKind, PhantomConfig, ProviderPolicy } from "../core/types.js"
+import { isSecretKeyName, redact } from "../utils/redact.js"
 
 export const CONFIG_VERSION = 1
+
+/** A config written by a newer build must never be downgraded or rewritten. */
+export function isFutureConfigVersion(value: unknown): boolean {
+  return typeof value === "number" && Number.isFinite(value) && value > CONFIG_VERSION
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false
+  const proto = Object.getPrototypeOf(value)
+  return proto === Object.prototype || proto === null
+}
+
+/** Fresh object/array at every level so validation can never mutate the defaults. */
+function deepClone<T>(value: T): T {
+  if (Array.isArray(value)) return value.map((item) => deepClone(item)) as T
+  if (isPlainObject(value)) {
+    const copy: Record<string, unknown> = {}
+    for (const [key, child] of Object.entries(value)) copy[key] = deepClone(child)
+    return copy as T
+  }
+  return value
+}
+
+/**
+ * Drop overrides whose shape contradicts the schema (a section must be an
+ * object, a list must be an array) so validation falls back to defaults
+ * instead of writing properties onto a string/array. Unknown keys survive.
+ */
+function sanitizeInput(raw: unknown, template: unknown, path: string, warnings: string[]): unknown {
+  if (Array.isArray(template)) {
+    if (raw === undefined || raw === null) return raw
+    if (!Array.isArray(raw)) {
+      warnings.push(`${path} must be an array; using defaults`)
+      return undefined
+    }
+    return raw.map((item, index) => sanitizeInput(item, template[0], `${path}[${index}]`, warnings))
+  }
+  if (!isPlainObject(template)) return deepClone(raw)
+  if (raw === undefined || raw === null) return raw
+  if (!isPlainObject(raw)) {
+    warnings.push(`${path} must be an object; using defaults`)
+    return undefined
+  }
+  const result: Record<string, unknown> = {}
+  for (const [key, value] of Object.entries(raw)) {
+    result[key] = key in template
+      ? sanitizeInput(value, (template as Record<string, unknown>)[key], path ? `${path}.${key}` : key, warnings)
+      : deepClone(value)
+  }
+  return result
+}
+
+function asSection(value: unknown): Record<string, unknown> {
+  return isPlainObject(value) ? value : {}
+}
 
 export const DEFAULT_CONFIG: PhantomConfig = {
   version: CONFIG_VERSION,
   enabled: true,
   orchestration: {
     mode: "automatic",
-    maxWorkers: 5,
+    maxWorkers: 25,
     parallelExecution: true,
     allowDynamicWorkers: true,
     requireUserApprovalForPaidModels: true,
     maxRetries: 1,
     workerAgent: "phantom.worker",
+    maxRetainedWorkers: 200,
   },
   models: {
     routingMode: "automatic",
@@ -61,6 +118,16 @@ export const DEFAULT_CONFIG: PhantomConfig = {
     shareContextOnlyWhenRequested: true,
     allowDestructiveTools: false,
   },
+  communication: {
+    enabled: true,
+    maxMessagesPerTask: 500,
+    maxMessageChars: 8000,
+    rateLimitPerMinute: 30,
+    maxThreadDepth: 12,
+    deliveryRetries: 3,
+    deliveryTimeoutMs: 3000,
+    maxCollaborationDepth: 4,
+  },
 }
 
 /** Deep merge plain objects; arrays and scalars from the override win. */
@@ -108,13 +175,19 @@ function bool(value: unknown, name: string, warnings: string[]): boolean | undef
  */
 export function validateConfig(input: unknown): ConfigValidation {
   const warnings: string[] = []
-  const raw = (input && typeof input === "object" && !Array.isArray(input) ? input : {}) as Record<string, unknown>
-  const config = merge(DEFAULT_CONFIG, raw)
+  const sanitized = sanitizeInput(input, DEFAULT_CONFIG, "", warnings)
+  const raw = asSection(sanitized)
+  const config = merge(deepClone(DEFAULT_CONFIG), raw)
 
   const version = num(raw.version, "version", warnings, 0)
-  config.version = version === undefined ? CONFIG_VERSION : Math.min(Math.floor(version), CONFIG_VERSION)
+  config.version = version === undefined ? CONFIG_VERSION : Math.floor(version)
+  if (isFutureConfigVersion(config.version)) {
+    warnings.push(
+      `config version ${config.version} is newer than supported version ${CONFIG_VERSION}; preserving it for forward compatibility`,
+    )
+  }
 
-  const orch = (raw.orchestration ?? {}) as Record<string, unknown>
+  const orch = asSection(raw.orchestration)
   const orchMode = orch.mode
   if (orchMode !== undefined && !new Set(["automatic", "manual"]).has(String(orchMode))) {
     warnings.push("orchestration.mode must be automatic or manual; using automatic")
@@ -124,13 +197,15 @@ export function validateConfig(input: unknown): ConfigValidation {
   config.orchestration.maxWorkers = Math.floor(maxWorkers ?? DEFAULT_CONFIG.orchestration.maxWorkers)
   const maxRetries = num(orch.maxRetries, "orchestration.maxRetries", warnings, 0)
   config.orchestration.maxRetries = Math.floor(maxRetries ?? DEFAULT_CONFIG.orchestration.maxRetries)
+  const maxRetained = num(orch.maxRetainedWorkers, "orchestration.maxRetainedWorkers", warnings, 1)
+  config.orchestration.maxRetainedWorkers = Math.floor(maxRetained ?? DEFAULT_CONFIG.orchestration.maxRetainedWorkers)
   for (const key of ["parallelExecution", "allowDynamicWorkers", "requireUserApprovalForPaidModels"] as const) {
     const value = bool(orch[key], `orchestration.${key}`, warnings)
     if (value !== undefined) config.orchestration[key] = value
   }
   if (typeof orch.workerAgent === "string" && orch.workerAgent) config.orchestration.workerAgent = orch.workerAgent
 
-  const models = (raw.models ?? {}) as Record<string, unknown>
+  const models = asSection(raw.models)
   const routingMode = models.routingMode
   if (routingMode !== undefined && !ROUTING_MODES.has(String(routingMode))) {
     warnings.push("models.routingMode is invalid; using automatic")
@@ -141,7 +216,7 @@ export function validateConfig(input: unknown): ConfigValidation {
     if (value !== undefined) config.models[key] = value
   }
 
-  const router = (models.phantomRouter ?? {}) as Record<string, unknown>
+  const router = asSection(models.phantomRouter)
   if (typeof router.baseURL === "string") config.models.phantomRouter.baseURL = router.baseURL
   if (typeof router.apiKeyEnv === "string") config.models.phantomRouter.apiKeyEnv = router.apiKeyEnv
   if (typeof router.modelsPath === "string" && router.modelsPath.startsWith("/")) {
@@ -160,12 +235,12 @@ export function validateConfig(input: unknown): ConfigValidation {
     const headers: Record<string, string> = {}
     for (const [key, value] of Object.entries(router.headers as Record<string, unknown>)) {
       if (typeof value !== "string") continue
-      if (/(authorization|api[_-]?key|token|secret)/i.test(key) && /(bearer\s|sk-|ghp_|xox[baprs]-)/i.test(value)) {
-        warnings.push(`models.phantomRouter.headers.${key} contained an inline secret; use apiKeyEnv instead`)
+      if (isSecretKeyName(key)) {
+        warnings.push(`models.phantomRouter.headers.${key} looks like a secret header; use apiKeyEnv instead`)
         headers[key] = "[redacted]"
         continue
       }
-      headers[key] = value
+      headers[key] = redact(value)
     }
     config.models.phantomRouter.headers = headers
   }
@@ -215,7 +290,7 @@ export function validateConfig(input: unknown): ConfigValidation {
     config.models.providers = policies
   }
 
-  const usage = (raw.usage ?? {}) as Record<string, unknown>
+  const usage = asSection(raw.usage)
   for (const key of ["tracking", "trackPerAgent", "trackPerProvider", "trackEstimatedCost"] as const) {
     const value = bool(usage[key], `usage.${key}`, warnings)
     if (value !== undefined) config.usage[key] = value
@@ -236,18 +311,29 @@ export function validateConfig(input: unknown): ConfigValidation {
     }
   }
   if (usage.pricingOverrides && typeof usage.pricingOverrides === "object" && !Array.isArray(usage.pricingOverrides)) {
-    const overrides: Record<string, { inputPerMillion: number; outputPerMillion: number }> = {}
+    const overrides: Record<
+      string,
+      { inputPerMillion: number; outputPerMillion: number; cacheReadPerMillion?: number; cacheWritePerMillion?: number }
+    > = {}
     for (const [key, value] of Object.entries(usage.pricingOverrides as Record<string, unknown>)) {
       if (!value || typeof value !== "object") continue
       const v = value as Record<string, unknown>
       const input = num(v.inputPerMillion, `pricingOverrides.${key}.inputPerMillion`, warnings, 0)
       const output = num(v.outputPerMillion, `pricingOverrides.${key}.outputPerMillion`, warnings, 0)
-      if (input !== undefined && output !== undefined) overrides[key] = { inputPerMillion: input, outputPerMillion: output }
+      if (input === undefined || output === undefined) continue
+      const cacheRead = num(v.cacheReadPerMillion, `pricingOverrides.${key}.cacheReadPerMillion`, warnings, 0)
+      const cacheWrite = num(v.cacheWritePerMillion, `pricingOverrides.${key}.cacheWritePerMillion`, warnings, 0)
+      overrides[key] = {
+        inputPerMillion: input,
+        outputPerMillion: output,
+        ...(cacheRead !== undefined && { cacheReadPerMillion: cacheRead }),
+        ...(cacheWrite !== undefined && { cacheWritePerMillion: cacheWrite }),
+      }
     }
     config.usage.pricingOverrides = overrides
   }
 
-  const dashboard = (raw.dashboard ?? {}) as Record<string, unknown>
+  const dashboard = asSection(raw.dashboard)
   for (const key of ["enabled", "liveActivity", "showTokenUsage", "showCost"] as const) {
     const value = bool(dashboard[key], `dashboard.${key}`, warnings)
     if (value !== undefined) config.dashboard[key] = value
@@ -257,14 +343,32 @@ export function validateConfig(input: unknown): ConfigValidation {
   const historyDays = num(dashboard.historyDays, "dashboard.historyDays", warnings, 1)
   config.dashboard.historyDays = Math.floor(historyDays ?? DEFAULT_CONFIG.dashboard.historyDays)
 
-  const storage = (raw.storage ?? {}) as Record<string, unknown>
+  const storage = asSection(raw.storage)
   if (typeof storage.directory === "string" && storage.directory) config.storage.directory = storage.directory
   if (typeof storage.file === "string" && storage.file) config.storage.file = storage.file
 
-  const security = (raw.security ?? {}) as Record<string, unknown>
+  const security = asSection(raw.security)
   for (const key of ["redactSecrets", "shareContextOnlyWhenRequested", "allowDestructiveTools"] as const) {
     const value = bool(security[key], `security.${key}`, warnings)
     if (value !== undefined) config.security[key] = value
+  }
+
+  const communication = asSection(raw.communication)
+  for (const key of ["enabled"] as const) {
+    const value = bool(communication[key], `communication.${key}`, warnings)
+    if (value !== undefined) config.communication[key] = value
+  }
+  for (const key of [
+    "maxMessagesPerTask",
+    "maxMessageChars",
+    "rateLimitPerMinute",
+    "maxThreadDepth",
+    "deliveryRetries",
+    "deliveryTimeoutMs",
+    "maxCollaborationDepth",
+  ] as const) {
+    const value = num(communication[key], `communication.${key}`, warnings, 1)
+    if (value !== undefined) config.communication[key] = Math.floor(value)
   }
 
   const maxConcurrent = config.usage.maxConcurrentWorkers ?? config.orchestration.maxWorkers
@@ -284,6 +388,7 @@ export function migrateConfig(raw: unknown): unknown {
     // v0 used a flat layout.
     const legacy = input as Record<string, unknown>
     migrated = {
+      ...legacy,
       version: 1,
       enabled: legacy.enabled,
       orchestration: legacy.orchestration ?? {

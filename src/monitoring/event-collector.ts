@@ -49,16 +49,26 @@ export class EventCollector {
 
   start(): void {
     if (this.controller) return
-    this.controller = new AbortController()
-    const signal = this.controller.signal
+    const controller = new AbortController()
+    this.controller = controller
+    const signal = controller.signal
     void (async () => {
       try {
         for await (const event of this.source.subscribe({ types: OBSERVED_EVENTS, signal })) {
           if (signal.aborted) break
-          await this.handler(event)
+          try {
+            await this.handler(event)
+          } catch (error) {
+            // One failing handler must not end the stream or drop later events.
+            if (!signal.aborted) console.error("[phantom-orchestrator] event handler failed:", error)
+          }
         }
       } catch (error) {
         if (!signal.aborted) console.error("[phantom-orchestrator] event stream stopped:", error)
+      } finally {
+        // Natural completion or a stream error must allow a fresh start; don't
+        // clear a newer controller installed by stop() + start().
+        if (this.controller === controller) this.controller = undefined
       }
     })()
   }

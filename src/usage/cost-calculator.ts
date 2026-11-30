@@ -1,11 +1,17 @@
 import type { ModelRef, PhantomConfig } from "../core/types.js"
+import type { ModelCostTier } from "../routing/provider-registry.js"
 import { PricingRegistry } from "./pricing-registry.js"
 
 export interface TokenLike {
   input: number
   output: number
+  reasoning?: number
   cacheRead?: number
   cacheWrite?: number
+}
+
+function clampTokens(value: number | undefined): number {
+  return typeof value === "number" && Number.isFinite(value) ? Math.max(0, value) : 0
 }
 
 export interface CostEstimate {
@@ -26,7 +32,7 @@ export class CostCalculator {
     return this.pricing
   }
 
-  updateCatalog(models: ReadonlyArray<{ id: string; providerID: string; cost?: { input: number; output: number }[] }>): void {
+  updateCatalog(models: ReadonlyArray<{ id: string; providerID: string; cost?: ModelCostTier[] }>): void {
     this.pricing.update(models)
   }
 
@@ -40,12 +46,19 @@ export class CostCalculator {
     }
     const pricing = this.pricing.lookup(ref)
     if (!pricing) return { usd: 0, source: "unknown", estimated: true }
-    const input = Math.max(0, tokens.input - (tokens.cacheRead ?? 0))
+    const input = clampTokens(tokens.input)
+    const output = clampTokens(tokens.output)
+    const reasoning = clampTokens(tokens.reasoning)
+    const cacheRead = clampTokens(tokens.cacheRead)
+    const cacheWrite = clampTokens(tokens.cacheWrite)
+    // Catalog cache rates win; the 0.1/1.25 Anthropic ratios are only fallbacks.
+    const cacheReadRate = pricing.cacheReadPerMillion ?? pricing.inputPerMillion * 0.1
+    const cacheWriteRate = pricing.cacheWritePerMillion ?? pricing.inputPerMillion * 1.25
     const usd =
       (input * pricing.inputPerMillion +
-        tokens.output * pricing.outputPerMillion +
-        (tokens.cacheRead ?? 0) * pricing.inputPerMillion * 0.1 +
-        (tokens.cacheWrite ?? 0) * pricing.inputPerMillion * 1.25) /
+        (output + reasoning) * pricing.outputPerMillion +
+        cacheRead * cacheReadRate +
+        cacheWrite * cacheWriteRate) /
       1_000_000
     return { usd, source: pricing.source, estimated: true }
   }

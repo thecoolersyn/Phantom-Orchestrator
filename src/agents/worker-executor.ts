@@ -7,6 +7,14 @@ export interface PermissionRule {
   effect: "allow" | "deny" | "ask"
 }
 
+/** Patch-only deny rules cover both write and edit actions for a claimed path. */
+export function fileDenyRules(paths: string[]): PermissionRule[] {
+  return paths.flatMap((path) => [
+    { action: "write", resource: path, effect: "deny" },
+    { action: "edit", resource: path, effect: "deny" },
+  ])
+}
+
 export interface CreateSessionInput {
   title: string
   parentID?: string
@@ -64,10 +72,6 @@ export class WorkerExecutor {
 
   async restrictFiles(sessionID: string, paths: string[]): Promise<void> {
     if (paths.length === 0) return
-    const permissions: PermissionRule[] = paths.flatMap((path) => [
-      { action: "write", resource: path, effect: "deny" },
-      { action: "edit", resource: path, effect: "deny" },
-    ])
-    await this.sessions.update({ sessionID, permissions })
+    await this.sessions.update({ sessionID, permissions: fileDenyRules(paths) })
   }
 }

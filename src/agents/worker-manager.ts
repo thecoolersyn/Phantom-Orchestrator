@@ -17,7 +17,7 @@ import type { ModelRouter } from "../routing/model-router.js"
 import type { TokenTracker } from "../usage/token-tracker.js"
 import { shortID } from "../utils/id.js"
 import { redact, summarizeToolInput, toolFilePath } from "../utils/redact.js"
-import { WorkerExecutor, type SessionPort } from "./worker-executor.js"
+import { fileDenyRules, WorkerExecutor, type SessionPort } from "./worker-executor.js"
 import { TaskQueue } from "./task-queue.js"
 
 export interface CreateWorkerInput {
@@ -35,6 +35,8 @@ export interface CreateWorkerInput {
   maxRetries?: number
   orchestratorSessionID: string
   orchestratorModel: ModelRef
+  /** Enqueue without emitting the per-worker activity burst (for large queues). */
+  queueOnly?: boolean
 }
 
 export interface WorkerManagerDeps {
@@ -47,6 +49,10 @@ export interface WorkerManagerDeps {
 }
 
 const ACTIVE: WorkerStatus[] = ["queued", "initializing", "running", "waiting-for-tool", "waiting-for-orchestrator"]
+const EXECUTING: WorkerStatus[] = ["initializing", "running", "waiting-for-tool", "waiting-for-orchestrator"]
+/** Grace period for sessions that emit idle before their final assistant text. */
+export const IDLE_DEBOUNCE_MS = 120
+const MAX_SEEN_TOOL_CALLS = 5_000
 
 export class WorkerManager {
   readonly progress = new ProgressMonitor()
@@ -56,7 +62,13 @@ export class WorkerManager {
   private readonly queue = new TaskQueue()
   private readonly toolHistory = new Map<string, ToolExecutionSummary[]>()
   private readonly toolCalls = new Map<string, number>()
-  private readonly seenToolCalls = new Set<string>()
+  /** Bounded LRU of `${sessionID}/${callID}` keys; insertion time is the recency marker. */
+  private readonly seenToolCalls = new Map<string, number>()
+  private readonly idleTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  /** Bumped whenever an idle timer is cleared so queued callbacks detect staleness. */
+  private readonly idleGenerations = new Map<string, number>()
+  /** Single serialization point for every worker state transition. */
+  private mutex: Promise<void> = Promise.resolve()
 
   constructor(private readonly deps: WorkerManagerDeps) {
     this.executor = new WorkerExecutor(deps.sessions)
@@ -64,6 +76,26 @@ export class WorkerManager {
 
   private now(): number {
     return this.deps.now?.() ?? Date.now()
+  }
+
+  /**
+   * Run a state transition exclusively. The chain is always released in a
+   * finally block, so a rejected operation cannot deadlock later transitions.
+   */
+  private serialized<T>(operation: () => Promise<T>): Promise<T> {
+    const previous = this.mutex
+    let release!: () => void
+    this.mutex = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    return (async () => {
+      await previous
+      try {
+        return await operation()
+      } finally {
+        release()
+      }
+    })()
   }
 
   private async emit(kind: ActivityKind, worker: WorkerTask, message: string, detail?: string): Promise<void> {
@@ -84,9 +116,11 @@ export class WorkerManager {
 
   /** Workers actually occupying an execution slot; queued workers do not. */
   private concurrency(): number {
-    return [...this.workers.values()].filter((worker) =>
-      ["initializing", "running", "waiting-for-tool", "waiting-for-orchestrator"].includes(worker.status),
-    ).length
+    return [...this.workers.values()].filter((worker) => EXECUTING.includes(worker.status)).length
+  }
+
+  private limit(): number {
+    return this.deps.config.usage.maxConcurrentWorkers ?? this.deps.config.orchestration.maxWorkers
   }
 
   list(): WorkerTask[] {
@@ -99,6 +133,10 @@ export class WorkerManager {
 
   /** Resolve a model, check budgets and conflicts, and register a worker. */
   async create(input: CreateWorkerInput): Promise<WorkerTask> {
+    return this.serialized(() => this.createInner(input))
+  }
+
+  private async createInner(input: CreateWorkerInput): Promise<WorkerTask> {
     if (!this.deps.config.orchestration.allowDynamicWorkers) {
       throw new Error("Dynamic workers are disabled in configuration")
     }
@@ -111,10 +149,24 @@ export class WorkerManager {
       })
       throw new Error(`Budget limit reached: ${budget.reason}. Ask the user before continuing.`)
     }
-    const limit = this.deps.config.usage.maxConcurrentWorkers ?? this.deps.config.orchestration.maxWorkers
-    if (this.activeCount() >= limit) {
-      throw new Error(`Maximum concurrent workers (${limit}) reached; queue the task or wait for a worker to finish`)
+    const dependsOn = [...new Set(input.dependsOn ?? [])]
+    for (const id of dependsOn) {
+      const dependency = this.workers.get(id)
+      if (!dependency) throw new Error(`Unknown dependency ${id}`)
+      if (this.terminal(dependency)) {
+        throw new Error(`Dependency ${id} is already ${dependency.status} and cannot be reused`)
+      }
     }
+    const existing = new Map(
+      [...this.workers.entries()].map(([id, worker]) => [id, { workerID: worker.workerID, dependsOn: worker.dependsOn }]),
+    )
+    if (this.queue.wouldCycle("pending", dependsOn, existing)) {
+      throw new Error("Task dependencies contain a cycle")
+    }
+
+    // At the concurrency cap the worker is still registered; pumpQueue will
+    // dispatch it as soon as a running worker frees a slot.
+    const atCapacity = this.concurrency() >= this.limit()
 
     const selection = await this.deps.router.select({
       mode: input.mode ?? this.deps.config.models.routingMode,
@@ -123,14 +175,6 @@ export class WorkerManager {
       requireTools: true,
     })
     if (!selection.candidate) throw new Error(`No eligible worker model: ${selection.reason}`)
-
-    const dependsOn = input.dependsOn ?? []
-    const existing = new Map(
-      [...this.workers.entries()].map(([id, worker]) => [id, { workerID: worker.workerID, dependsOn: worker.dependsOn }]),
-    )
-    if (this.queue.wouldCycle("pending", dependsOn, existing)) {
-      throw new Error("Task dependencies contain a cycle")
-    }
 
     const workerID = shortID("worker")
     const files = input.files ?? []
@@ -168,17 +212,43 @@ export class WorkerManager {
     }
     this.workers.set(workerID, worker)
     this.queue.add({ workerID, dependsOn })
-    await this.emit("worker.created", worker, `Worker ${workerID} created`)
-    await this.emit("task.assigned", worker, `Task assigned: ${worker.title}`, redact(input.description, this.deps.config.security.redactSecrets))
-    await this.deps.activity.emit({
-      kind: "model.selected",
-      workerID,
-      taskID: input.taskID,
-      model: worker.model,
-      message: `Model ${worker.model.providerID}/${worker.model.id} selected: ${selection.reason}`,
-    })
+    if (!input.queueOnly) {
+      await this.emit("worker.created", worker, `Worker ${workerID} created`)
+      await this.emit(
+        "task.assigned",
+        worker,
+        `Task assigned: ${worker.title}`,
+        redact(input.description, this.deps.config.security.redactSecrets),
+      )
+      await this.deps.activity.emit({
+        kind: "model.selected",
+        workerID,
+        taskID: input.taskID,
+        model: worker.model,
+        message: `Model ${worker.model.providerID}/${worker.model.id} selected: ${selection.reason}`,
+      })
+    }
     await this.pumpQueue()
+    this.pruneRetained()
     return worker
+  }
+
+  /** Bound in-memory worker state; completed history stays in the JSONL store. */
+  private pruneRetained(): void {
+    const limit = Math.max(1, this.deps.config.orchestration.maxRetainedWorkers || 200)
+    const terminal = [...this.workers.values()]
+      .filter((worker) => this.terminal(worker) && this.queue.has(worker.workerID) === false)
+      .sort((a, b) => (b.completedAt ?? b.createdAt) - (a.completedAt ?? a.createdAt))
+    for (const worker of terminal.slice(limit)) {
+      this.workers.delete(worker.workerID)
+      if (worker.sessionID) {
+        this.bySession.delete(worker.sessionID)
+        this.idleTimers.delete(worker.sessionID)
+        this.idleGenerations.delete(worker.sessionID)
+      }
+      this.toolHistory.delete(worker.workerID)
+      this.toolCalls.delete(worker.workerID)
+    }
   }
 
   private findConflicts(workerID: string, files: FileClaim[]): string[] {
@@ -195,17 +265,21 @@ export class WorkerManager {
     return [...new Set(conflicts)]
   }
 
+  /** Must be called with the serialization lock held. */
   private async pumpQueue(): Promise<void> {
-    const limit = this.deps.config.usage.maxConcurrentWorkers ?? this.deps.config.orchestration.maxWorkers
-    const terminal = new Set([...this.workers.values()].filter((w) => this.terminal(w)).map((w) => w.workerID))
+    // Only successful completion satisfies a dependency; failed/cancelled
+    // prerequisites are propagated to their descendants by fail()/cancel().
+    const completed = new Set(
+      [...this.workers.values()].filter((worker) => worker.status === "completed").map((worker) => worker.workerID),
+    )
     const ready = this.queue
-      .ready(terminal)
+      .ready(completed)
       .map((item) => this.workers.get(item.workerID))
       .filter((worker): worker is WorkerTask => !!worker && worker.status === "queued")
       .sort((left, right) => right.priority - left.priority)
 
     for (const worker of ready) {
-      if (this.concurrency() >= limit) break
+      if (this.concurrency() >= this.limit()) break
       await this.dispatch(worker)
     }
   }
@@ -225,12 +299,22 @@ export class WorkerManager {
       )
     }
     sections.push(
-      "Do not call orchestrator_* tools. Do not share unrelated conversation history or credentials. Respect OpenCode permissions.",
+      [
+        "COLLABORATION: You may use agent_* tools to message peers directly, request assistance, share findings, propose alternatives, request reviews, and coordinate files. Call agent_get_messages at the start of each turn to receive asynchronous messages.",
+        "Shared channels: general, research, architecture, implementation, review, debugging. Use the channel relevant to your work.",
+        "Never silently accept another worker's conclusion: evaluate it technically and justify your own decision. Escalate unresolved disagreements with agent_propose_change; the orchestrator decides.",
+        "Do not call orchestrator_* tools. Do not share unrelated conversation history or credentials. Respect OpenCode permissions.",
+      ].join("\n"),
     )
     return sections.join("\n\n")
   }
 
+  /** Must be called with the serialization lock held. */
   private async dispatch(worker: WorkerTask): Promise<void> {
+    // Re-check both status and slot count after the serial transition point:
+    // a snapshot taken by pumpQueue may be stale by the time we get here.
+    if (worker.status !== "queued") return
+    if (this.concurrency() >= this.limit()) return
     worker.status = "initializing"
     worker.startedAt = this.now()
     worker.progress = this.progress.progress(worker.status, 0, false)
@@ -246,7 +330,7 @@ export class WorkerManager {
           phantomTaskID: worker.taskID,
           phantomAttempt: worker.attempt,
         },
-        permissions: conflicts.map((path) => ({ action: "edit", resource: path, effect: "deny" as const })),
+        permissions: fileDenyRules(conflicts),
       })
       worker.sessionID = session
       this.bySession.set(session, worker.workerID)
@@ -257,13 +341,19 @@ export class WorkerManager {
       worker.progress = this.progress.progress(worker.status, 0, false)
     } catch (error) {
       worker.error = error instanceof Error ? error.message : String(error)
-      await this.fail(worker, worker.error)
+      await this.failInner(worker, worker.error)
     }
   }
 
   private workerForSession(sessionID: string): WorkerTask | undefined {
     const workerID = this.bySession.get(sessionID)
     return workerID ? this.workers.get(workerID) : undefined
+  }
+
+  /** Resolve a worker session to the identity needed by agent communication tools. */
+  identityForSession(sessionID: string): { workerID: string; taskID: string } | undefined {
+    const worker = this.workerForSession(sessionID)
+    return worker ? { workerID: worker.workerID, taskID: worker.taskID } : undefined
   }
 
   async recordTool(input: {
@@ -274,12 +364,38 @@ export class WorkerManager {
     status: "started" | "completed" | "error"
     agent?: string
   }): Promise<void> {
+    return this.serialized(() => this.recordToolInner(input))
+  }
+
+  /** Deduplicate only when a real callID is present; tool names are not unique. */
+  private markToolCall(key: string): boolean {
+    const seen = this.seenToolCalls.get(key)
+    if (seen !== undefined) {
+      this.seenToolCalls.delete(key)
+      this.seenToolCalls.set(key, seen)
+      return false
+    }
+    this.seenToolCalls.set(key, this.now())
+    if (this.seenToolCalls.size > MAX_SEEN_TOOL_CALLS) {
+      const oldest = this.seenToolCalls.keys().next()
+      if (!oldest.done) this.seenToolCalls.delete(oldest.value)
+    }
+    return true
+  }
+
+  /** Must be called with the serialization lock held. */
+  private async recordToolInner(input: {
+    sessionID: string
+    tool: string
+    callID?: string
+    input?: unknown
+    status: "started" | "completed" | "error"
+    agent?: string
+  }): Promise<void> {
     const worker = this.workerForSession(input.sessionID)
-    if (!worker) return
-    const key = `${input.sessionID}/${input.callID ?? input.tool}`
+    if (!worker || this.terminal(worker)) return
     if (input.status === "started") {
-      if (this.seenToolCalls.has(key)) return
-      this.seenToolCalls.add(key)
+      if (input.callID && !this.markToolCall(`${input.sessionID}/${input.callID}`)) return
       this.toolCalls.set(worker.workerID, (this.toolCalls.get(worker.workerID) ?? 0) + 1)
       worker.status = "waiting-for-tool"
       worker.progress = this.progress.progress(worker.status, this.toolCalls.get(worker.workerID) ?? 0, false)
@@ -303,21 +419,79 @@ export class WorkerManager {
 
   /** Translate public OpenCode events into worker state changes. */
   async handleEvent(event: ObservedEvent): Promise<void> {
+    return this.serialized(() => this.handleEventInner(event))
+  }
+
+  private clearIdleTimer(sessionID: string): void {
+    const timer = this.idleTimers.get(sessionID)
+    if (timer) clearTimeout(timer)
+    this.idleTimers.delete(sessionID)
+    // Even if the callback already queued itself on the mutex, the new
+    // generation lets it detect that this timer is no longer authoritative.
+    this.idleGenerations.set(sessionID, (this.idleGenerations.get(sessionID) ?? 0) + 1)
+  }
+
+  /** Must be called with the serialization lock held. */
+  private scheduleIdleCompletion(worker: WorkerTask): void {
+    const sessionID = worker.sessionID
+    if (!sessionID) return
+    this.clearIdleTimer(sessionID)
+    const generation = this.idleGenerations.get(sessionID) ?? 0
+    const timer = setTimeout(() => {
+      this.idleTimers.delete(sessionID)
+      void this.serialized(async () => {
+        // New activity invalidated this debounce after the timer fired.
+        if ((this.idleGenerations.get(sessionID) ?? 0) !== generation) return
+        const current = this.workers.get(worker.workerID)
+        if (!current || current.sessionID !== sessionID || this.terminal(current)) return
+        if (current.status !== "running" && current.status !== "waiting-for-tool") return
+        // Re-check the session text: final assistant text can arrive between
+        // the idle event and this callback, and an in-session retry can leave
+        // an older message as the most recent one with text.
+        let hasFinalText = false
+        try {
+          const result = await this.executor.result(sessionID)
+          hasFinalText = !!result.text?.trim()
+        } catch {
+          hasFinalText = false
+        }
+        // A tool still in flight is new work; let its completion reschedule
+        // the debounce instead of finishing the worker prematurely.
+        if (!hasFinalText && current.status === "waiting-for-tool") return
+        await this.completeInner(current)
+      }).catch(() => undefined)
+    }, IDLE_DEBOUNCE_MS)
+    const maybeUnref = timer as unknown as { unref?: () => void }
+    maybeUnref.unref?.()
+    this.idleTimers.set(sessionID, timer)
+  }
+
+  /** Must be called with the serialization lock held. */
+  private async handleEventInner(event: ObservedEvent): Promise<void> {
     const data = event.data ?? {}
     const sessionID = typeof data.sessionID === "string" ? data.sessionID : undefined
     if (!sessionID) return
     const worker = this.workerForSession(sessionID)
     if (!worker) return
     const now = event.created ?? event.timestamp ?? this.now()
+    // Terminal workers must never be resurrected by late or duplicate events.
+    const terminal = this.terminal(worker)
+
+    // Any fresh activity (tool call, step/execution start, permission request,
+    // usage update, ...) supersedes a pending idle-debounce completion. The
+    // session.idle event itself is the one that arms the debounce, so it is
+    // handled by the switch below instead of invalidating here.
+    if (!terminal && event.type !== "session.idle") this.clearIdleTimer(sessionID)
 
     switch (event.type) {
       case "session.execution.started":
       case "session.step.started":
-        if (worker.status !== "completed") worker.status = "running"
+        if (!terminal) worker.status = "running"
         break
       case "session.tool.called": {
+        if (terminal) break
         const input = data.input as Record<string, unknown> | undefined
-        await this.recordTool({
+        await this.recordToolInner({
           sessionID,
           tool: typeof data.tool === "string" ? data.tool : "tool",
           callID: typeof data.id === "string" ? data.id : undefined,
@@ -328,12 +502,15 @@ export class WorkerManager {
       }
       case "session.tool.success":
       case "session.tool.failed": {
+        if (terminal) break
         const tool = typeof data.tool === "string" ? data.tool : "tool"
         worker.status = "running"
+        worker.progress = this.progress.progress(worker.status, this.toolCalls.get(worker.workerID) ?? 0, false)
         await this.emit("tool.finished", worker, `${tool} ${event.type === "session.tool.failed" ? "failed" : "completed"}`)
         break
       }
       case "permission.asked":
+        if (terminal) break
         worker.status = "waiting-for-orchestrator"
         await this.emit("worker.waiting", worker, "Worker is waiting for an orchestrator/user decision")
         break
@@ -356,7 +533,7 @@ export class WorkerManager {
             files: Array.isArray(data.files) ? data.files.filter((f): f is string => typeof f === "string") : undefined,
           })
         }
-        worker.progress = this.progress.progress(worker.status, this.toolCalls.get(worker.workerID) ?? 0, true)
+        if (!terminal) worker.progress = this.progress.progress(worker.status, this.toolCalls.get(worker.workerID) ?? 0, true)
         break
       }
       case "session.usage.updated": {
@@ -379,20 +556,39 @@ export class WorkerManager {
         break
       }
       case "session.execution.succeeded":
-        await this.complete(worker)
+        this.clearIdleTimer(sessionID)
+        await this.completeInner(worker)
         break
       case "session.execution.failed": {
+        this.clearIdleTimer(sessionID)
         const error = data.error as { message?: string } | undefined
-        await this.fail(worker, error?.message ?? "worker execution failed")
+        await this.failInner(worker, error?.message ?? "worker execution failed")
         break
       }
       case "session.execution.interrupted":
-        await this.cancel(worker, true)
+        this.clearIdleTimer(sessionID)
+        await this.cancelInner(worker, true)
         break
-      case "session.idle":
-        if (worker.status === "running" || worker.status === "waiting-for-tool") await this.complete(worker)
+      case "session.idle": {
+        if (terminal || (worker.status !== "running" && worker.status !== "waiting-for-tool")) break
+        let hasFinalText = false
+        try {
+          const result = await this.executor.result(sessionID)
+          hasFinalText = !!result.text?.trim()
+        } catch {
+          hasFinalText = false
+        }
+        if (hasFinalText) {
+          this.clearIdleTimer(sessionID)
+          await this.completeInner(worker)
+        } else {
+          // Final assistant text may still be arriving; don't complete early.
+          this.scheduleIdleCompletion(worker)
+        }
         break
+      }
       case "session.model.selected": {
+        if (terminal) break
         const model = data.model as ModelRef | undefined
         if (model && (model.id !== worker.model.id || model.providerID !== worker.model.providerID)) {
           const previous = worker.model
@@ -404,26 +600,40 @@ export class WorkerManager {
     }
   }
 
-  private async complete(worker: WorkerTask): Promise<void> {
+  /** Must be called with the serialization lock held. */
+  private async completeInner(worker: WorkerTask): Promise<void> {
     if (this.terminal(worker)) return
+    if (worker.sessionID) this.clearIdleTimer(worker.sessionID)
     let text: string | undefined
     let error: string | undefined
     if (worker.sessionID) {
-      const result = await this.executor.result(worker.sessionID)
-      text = result.text
-      error = result.error
+      try {
+        const result = await this.executor.result(worker.sessionID)
+        text = result.text
+        error = result.error
+      } catch (cause) {
+        error = cause instanceof Error ? cause.message : String(cause)
+      }
+    }
+    if (error) {
+      // An aggregate carrying an error is a failure, never a completion.
+      await this.failInner(worker, error)
+      return
     }
     worker.result = text ?? "(no text result)"
     worker.status = "completed"
     worker.completedAt = this.now()
     worker.progress = 100
-    worker.error = error
+    worker.error = undefined
     await this.emit("worker.completed", worker, `Worker ${worker.workerID} completed`, text ? text.slice(0, 500) : undefined)
     this.queue.remove(worker.workerID)
     await this.pumpQueue()
   }
 
-  private async fail(worker: WorkerTask, reason: string): Promise<void> {
+  /** Must be called with the serialization lock held. */
+  private async failInner(worker: WorkerTask, reason: string): Promise<void> {
+    if (this.terminal(worker)) return
+    if (worker.sessionID) this.clearIdleTimer(worker.sessionID)
     worker.error = redact(reason, this.deps.config.security.redactSecrets)
     await this.emit("worker.failed", worker, `Worker ${worker.workerID} failed: ${worker.error}`)
     if (worker.attempt <= worker.maxRetries) {
@@ -433,53 +643,129 @@ export class WorkerManager {
       if (worker.sessionID) {
         // Retry in the existing session so relevant partial context is preserved.
         worker.status = "running"
-        await this.executor.send(worker.sessionID, `The previous attempt failed (${worker.error}). Retry the task now.`)
+        try {
+          await this.executor.send(worker.sessionID, `The previous attempt failed (${worker.error}). Retry the task now.`)
+          await this.pumpQueue()
+          return
+        } catch (cause) {
+          // A failed retry send must not leave the worker stuck running.
+          worker.error = redact(cause instanceof Error ? cause.message : String(cause), this.deps.config.security.redactSecrets)
+        }
       } else {
         worker.status = "queued"
+        await this.pumpQueue()
+        return
       }
-      await this.pumpQueue()
-      return
     }
     worker.status = "failed"
     worker.completedAt = this.now()
     worker.progress = 100
     this.queue.remove(worker.workerID)
+    await this.propagateDependencyLoss(worker)
     await this.pumpQueue()
   }
 
+  private descendantsOf(workerID: string): WorkerTask[] {
+    const result: WorkerTask[] = []
+    const stack = [workerID]
+    const seen = new Set<string>([workerID])
+    while (stack.length > 0) {
+      const current = stack.pop()!
+      for (const candidate of this.workers.values()) {
+        if (seen.has(candidate.workerID) || !candidate.dependsOn.includes(current)) continue
+        seen.add(candidate.workerID)
+        result.push(candidate)
+        stack.push(candidate.workerID)
+      }
+    }
+    return result
+  }
+
+  /** Failed/cancelled prerequisites make all transitive descendants terminal too. */
+  private async propagateDependencyLoss(worker: WorkerTask): Promise<void> {
+    const status = worker.status === "cancelled" ? "cancelled" : "failed"
+    for (const descendant of this.descendantsOf(worker.workerID)) {
+      if (this.terminal(descendant)) continue
+      if (descendant.sessionID) this.clearIdleTimer(descendant.sessionID)
+      descendant.error = `Dependency ${worker.workerID} ${status}: ${worker.error ?? status}`
+      descendant.status = status
+      descendant.completedAt = this.now()
+      descendant.progress = 100
+      this.queue.remove(descendant.workerID)
+      if (descendant.sessionID) {
+        const interrupted = await this.executor.interrupt(descendant.sessionID)
+        if (!interrupted) {
+          await this.emit(
+            "orchestration.info",
+            descendant,
+            `Could not interrupt session ${descendant.sessionID}; dependent worker was already marked ${status}`,
+          )
+        }
+      }
+      if (status === "cancelled") {
+        await this.emit("worker.cancelled", descendant, `Worker ${descendant.workerID} cancelled via dependency ${worker.workerID}`)
+      } else {
+        await this.emit("worker.failed", descendant, `Worker ${descendant.workerID} failed: ${descendant.error}`)
+      }
+    }
+  }
+
   async cancel(worker: WorkerTask | string, expected = false): Promise<boolean> {
+    return this.serialized(() => this.cancelInner(worker, expected))
+  }
+
+  /** Must be called with the serialization lock held. */
+  private async cancelInner(worker: WorkerTask | string, expected = false): Promise<boolean> {
     const task = typeof worker === "string" ? this.workers.get(worker) : worker
     if (!task) return false
-    if (task.sessionID && !this.terminal(task)) await this.executor.interrupt(task.sessionID)
+    if (this.terminal(task)) return true
+    if (task.sessionID) this.clearIdleTimer(task.sessionID)
+    if (!expected && task.sessionID) {
+      const interrupted = await this.executor.interrupt(task.sessionID)
+      if (!interrupted) {
+        await this.emit(
+          "orchestration.info",
+          task,
+          `Could not interrupt session ${task.sessionID}; worker ${task.workerID} was not cancelled`,
+        )
+        task.error = `Failed to interrupt session ${task.sessionID}`
+        return false
+      }
+    }
     task.status = "cancelled"
     task.completedAt = this.now()
     task.progress = 100
     if (!expected) await this.emit("worker.cancelled", task, `Worker ${task.workerID} cancelled`)
     this.queue.remove(task.workerID)
+    await this.propagateDependencyLoss(task)
     await this.pumpQueue()
     return true
   }
 
   async sendMessage(workerID: string, message: string): Promise<void> {
-    const worker = this.workers.get(workerID)
-    if (!worker) throw new Error(`Unknown worker ${workerID}`)
-    if (!worker.sessionID) throw new Error(`Worker ${workerID} has no session yet`)
-    await this.executor.send(worker.sessionID, message)
-    await this.emit("message.sent", worker, `Message sent to worker ${workerID}`, message)
+    return this.serialized(async () => {
+      const worker = this.workers.get(workerID)
+      if (!worker) throw new Error(`Unknown worker ${workerID}`)
+      if (!worker.sessionID) throw new Error(`Worker ${workerID} has no session yet`)
+      await this.executor.send(worker.sessionID, message)
+      await this.emit("message.sent", worker, `Message sent to worker ${workerID}`, message)
+    })
   }
 
   async collect(workerIDs?: string[]): Promise<WorkerDetail[]> {
-    const selected = workerIDs
-      ? workerIDs.map((id) => this.workers.get(id)).filter((w): w is WorkerTask => !!w)
-      : [...this.workers.values()]
-    const results = selected.filter((worker) => this.terminal(worker) || worker.result)
-    for (const worker of results) {
-      if (!worker.resultReturned) {
-        worker.resultReturned = true
-        await this.emit("results.returned", worker, `Results from ${worker.workerID} returned to orchestrator`)
+    return this.serialized(async () => {
+      const selected = workerIDs
+        ? workerIDs.map((id) => this.workers.get(id)).filter((w): w is WorkerTask => !!w)
+        : [...this.workers.values()]
+      const results = selected.filter((worker) => this.terminal(worker) || worker.result)
+      for (const worker of results) {
+        if (!worker.resultReturned) {
+          worker.resultReturned = true
+          await this.emit("results.returned", worker, `Results from ${worker.workerID} returned to orchestrator`)
+        }
       }
-    }
-    return results.map((worker) => this.detail(worker.workerID)).filter((detail): detail is WorkerDetail => !!detail)
+      return results.map((worker) => this.detail(worker.workerID)).filter((detail): detail is WorkerDetail => !!detail)
+    })
   }
 
   summary(workerID: string): WorkerSummary | undefined {

@@ -16,7 +16,8 @@ export class ActivityTracker {
 
   async init(): Promise<void> {
     const history = await this.store.read<ActivityEvent>({ type: "activity", limit: this.config.dashboard.maxActivityEntries })
-    this.entries = history.reverse().map((entry) => entry.data)
+    // store.read() is already newest-first, matching emit()'s unshift.
+    this.entries = history.map((entry) => entry.data)
   }
 
   onEvent(listener: (event: ActivityEvent) => void): () => void {

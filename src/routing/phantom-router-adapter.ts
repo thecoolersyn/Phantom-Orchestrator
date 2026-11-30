@@ -1,7 +1,7 @@
 import type { ModelCandidate, PhantomConfig } from "../core/types.js"
 
 interface OpenAIModelResponse {
-  data?: Array<{ id?: string; owned_by?: string; context_window?: number }>
+  data?: Array<{ id?: string; owned_by?: string; context_window?: number; variant?: string }>
 }
 
 export interface PhantomRouterProbe {
@@ -10,6 +10,14 @@ export interface PhantomRouterProbe {
   candidates: ModelCandidate[]
   endpoint: string
 }
+
+/**
+ * Provider ID owned by this plugin. A remote `owned_by` value is untrusted:
+ * letting it select a local provider policy would let the endpoint opt itself
+ * into `subscription`/`allowPaid` and become approval-free. Only this fixed ID
+ * (or an explicit config entry keyed by it) is consulted for policy.
+ */
+export const PHANTOM_ROUTER_PROVIDER_ID = "phantom-router"
 
 /**
  * Adapter for Phantom Router-compatible endpoints.
@@ -57,10 +65,16 @@ export class PhantomRouterAdapter {
     }
 
     const controller = new AbortController()
+    // An already-aborted caller signal will never dispatch an "abort" event,
+    // so abort the internal controller eagerly and skip the fetch entirely.
+    if (signal?.aborted) controller.abort()
     const timeout = setTimeout(() => controller.abort(), settings.timeoutMs)
     const forward = () => controller.abort()
     signal?.addEventListener("abort", forward, { once: true })
     try {
+      if (controller.signal.aborted) {
+        return { ok: false, reason: "discovery cancelled", candidates: [], endpoint: this.endpoint }
+      }
       const response = await this.fetchImpl(`${this.endpoint}${settings.modelsPath}`, {
         headers: this.headers(),
         signal: controller.signal,
@@ -70,23 +84,34 @@ export class PhantomRouterAdapter {
       }
       const payload = (await response.json()) as OpenAIModelResponse
       const models = Array.isArray(payload.data) ? payload.data : []
+      // Local-only policy: never derived from the remote `owned_by` field.
+      const policy = this.config.models.providers[PHANTOM_ROUTER_PROVIDER_ID]
+      const subscription = policy?.subscription === true
+      const disabled = policy?.disabled === true
+      const allowPaid =
+        policy?.allowPaid === true || this.config.orchestration.requireUserApprovalForPaidModels === false
+      // Models discovered here carry no pricing. Treat them as unknown-cost
+      // (not free) and require approval unless the user explicitly allowed
+      // paid models, granted a subscription entitlement, or disabled the
+      // provider (disabled models always require approval).
+      const requiresApproval = disabled || (!subscription && !allowPaid)
       const candidates = models
-        .filter((model): model is { id: string; owned_by?: string; context_window?: number } => typeof model.id === "string")
+        .filter(
+          (model): model is { id: string; owned_by?: string; context_window?: number; variant?: string } =>
+            typeof model.id === "string",
+        )
         .map((model) => {
           const alias = settings.aliases[model.id]
-          const providerID = model.owned_by || "phantom-router"
-          const policy = this.config.models.providers[providerID]
-          const paid = (policy?.allowPaid === false && policy?.subscription !== true) || policy?.subscription === true
           return {
-            ref: { providerID, id: model.id },
+            ref: { providerID: PHANTOM_ROUTER_PROVIDER_ID, id: model.id, variant: model.variant },
             name: alias ?? model.id,
             source: "phantom-router" as const,
-            billing: policy?.subscription ? ("subscription" as const) : paid ? ("payg" as const) : ("custom-endpoint" as const),
+            billing: subscription ? ("subscription" as const) : ("unknown" as const),
             free: false,
             tools: true,
             contextWindow: model.context_window ?? 128_000,
             maxOutput: 8_000,
-            requiresApproval: policy?.disabled === true || (paid && policy?.allowPaid !== true),
+            requiresApproval,
             reason: alias ? `alias ${alias}` : "discovered from OpenAI-compatible models endpoint",
           }
         })

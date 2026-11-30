@@ -1,6 +1,6 @@
 import type { ModelCandidate, ModelRef, PhantomConfig, RoutingMode } from "../core/types.js"
 import { CustomModels } from "./custom-models.js"
-import { FreeTierDetector } from "./free-tier-detector.js"
+import { FreeTierDetector, readQuotaSource } from "./free-tier-detector.js"
 import { PhantomRouterAdapter } from "./phantom-router-adapter.js"
 import { asRef, type DiscoveryPort, type ModelInfoLike, ProviderRegistry } from "./provider-registry.js"
 
@@ -13,6 +13,8 @@ export interface SelectionRequest {
   preferredModel?: string
   /** Explicit model from the orchestrator or user; still checked for permission. */
   explicit?: ModelRef
+  /** Discard cached discovery before selecting (e.g. after config/provider changes). */
+  refresh?: boolean
   signal?: AbortSignal
 }
 
@@ -29,6 +31,13 @@ export interface ModelRouterDependencies {
   phantomRouter: PhantomRouterAdapter
   env?: Record<string, string | undefined>
   now?: () => number
+  /**
+   * Remaining free quota in USD per provider. Injected into FreeTierDetector so
+   * an exhausted quota is no longer presented as approval-free and the
+   * remaining amount appears in selection reasons. The usage tracker owns the
+   * spend data; pass its provider-level remainder here when available.
+   */
+  quotaRemainingUSD?: (providerID: string) => number | undefined
 }
 
 const CACHE_TTL_MS = 60_000
@@ -38,60 +47,112 @@ export class ModelRouter {
   private readonly detector: FreeTierDetector
   private cache: { at: number; candidates: ModelCandidate[] } | undefined
   private inflight: Promise<ModelCandidate[]> | undefined
+  /** Bumped on every invalidate() so stale discovery cannot repopulate the cache. */
+  private generation = 0
 
   constructor(private readonly deps: ModelRouterDependencies) {
     this.registry = new ProviderRegistry(deps.discovery, deps.config)
-    this.detector = new FreeTierDetector(deps.config)
+    // Default to the tracker's registered quota source. TokenTracker registers
+    // itself against the shared config object in its constructor (index.ts
+    // constructs it before the router with the same config), so an exhausted
+    // free quota is honoured in production without editing the entrypoint.
+    // An explicit dependency still wins for tests and custom wiring.
+    const fallback = (providerID: string): number | undefined => readQuotaSource(deps.config, providerID)
+    this.detector = new FreeTierDetector(deps.config, deps.quotaRemainingUSD ?? fallback)
   }
 
+  /** Directly wire a remaining-quota source (e.g. `usage.remainingFreeQuotaUSD`). */
+  setQuotaRemainingUSD(callback: (providerID: string) => number | undefined): void {
+    this.detector.setQuotaRemainingUSD(callback)
+  }
+
+  /**
+   * Drop cached and in-flight discovery. Call this when providers, custom
+   * models or policies change; in-flight results from before the call are
+   * ignored for cache purposes. Quota changes need no invalidation because
+   * classification is re-run on every select(). SelectionRequest.refresh wires
+   * this into select() for callers without a direct router reference.
+   */
   invalidate(): void {
+    this.generation += 1
     this.cache = undefined
+    this.inflight = undefined
   }
 
   private async discover(signal?: AbortSignal): Promise<ModelCandidate[]> {
-    if (this.cache && (this.deps.now?.() ?? Date.now()) - this.cache.at < CACHE_TTL_MS) return this.cache.candidates
+    const now = () => this.deps.now?.() ?? Date.now()
+    if (this.cache && now() - this.cache.at < CACHE_TTL_MS) return this.cache.candidates
     if (this.inflight) return this.inflight
-    this.inflight = (async () => {
+    const generation = this.generation
+    const pending = (async () => {
       const providers = await this.registry.providers()
       const candidates: ModelCandidate[] = []
       for (const provider of providers) {
         if (!provider.available || provider.policy.disabled) continue
         for (const model of provider.models) {
-          candidates.push(this.detector.classify(await this.registry.candidateFromModel(model, "opencode")))
+          candidates.push(await this.registry.candidateFromModel(model, "opencode"))
         }
       }
-      candidates.push(...this.deps.customModels.candidates().map((c) => this.detector.classify(c)))
+      candidates.push(...this.deps.customModels.candidates())
       if (this.deps.config.models.allowPhantomRouter) {
         const probe = await this.deps.phantomRouter.probe(signal)
-        candidates.push(...probe.candidates.map((c) => this.detector.classify(c)))
+        candidates.push(...probe.candidates)
       }
       const seen = new Set<string>()
       const unique = candidates.filter((candidate) => {
-        const key = `${candidate.ref.providerID}/${candidate.ref.id}`
+        const key = `${candidate.ref.providerID}/${candidate.ref.id}/${candidate.ref.variant ?? ""}`
         if (seen.has(key)) return false
         seen.add(key)
         return true
       })
-      this.cache = { at: this.deps.now?.() ?? Date.now(), candidates: unique }
+      // A stale in-flight discovery must never write into a freshly invalidated cache.
+      if (generation === this.generation) this.cache = { at: now(), candidates: unique }
       return unique
     })()
+    this.inflight = pending
     try {
-      return await this.inflight
+      return await pending
     } finally {
-      this.inflight = undefined
+      if (generation === this.generation) this.inflight = undefined
     }
   }
 
+  private refMatches(ref: ModelRef, candidate: ModelRef): boolean {
+    if (ref.providerID !== candidate.providerID || ref.id !== candidate.id) return false
+    return ref.variant === undefined || candidate.variant === undefined || ref.variant === candidate.variant
+  }
+
+  private withVariant(candidate: ModelCandidate, ref: ModelRef): ModelCandidate {
+    if (!ref.variant || candidate.ref.variant === ref.variant) return candidate
+    return { ...candidate, ref: { ...candidate.ref, variant: ref.variant } }
+  }
+
+  private async fallbackFromModel(
+    ref: ModelRef,
+    source: ModelCandidate["source"],
+    models?: ModelInfoLike[],
+  ): Promise<ModelCandidate | undefined> {
+    const model = this.registry.findModel(ref, models ?? (await this.models()))
+    if (!model) return undefined
+    // Discovery candidates already skip unavailable providers and disabled
+    // models; fallbacks must apply the same filters.
+    if (model.enabled === false || model.status === "deprecated") return undefined
+    if (!(await this.registry.isAvailable(model.providerID))) return undefined
+    return this.detector.classify(await this.registry.candidateFromModel(model, source, ref.variant))
+  }
+
   private async findModel(ref: ModelRef, candidates: ModelCandidate[], models: ModelInfoLike[]): Promise<ModelCandidate | undefined> {
-    const exact = candidates.find((c) => c.ref.providerID === ref.providerID && c.ref.id === ref.id)
-    if (exact) return exact
-    const model = this.registry.findModel(ref, models)
-    if (model) return this.registry.candidateFromModel(model, "fallback")
-    return undefined
+    const exact = candidates.find((c) => this.refMatches(ref, c.ref))
+    if (exact) return this.withVariant(exact, ref)
+    return this.fallbackFromModel(ref, "fallback", models)
   }
 
   async select(request: SelectionRequest): Promise<SelectionResult> {
-    const all = await this.discover(request.signal)
+    if (request.refresh) this.invalidate()
+    // Classify on every selection, not once per cached discovery: spend and
+    // quota change between selections, so an exhausted allowance must take
+    // effect immediately rather than waiting for the cache TTL.
+    const all = (await this.discover(request.signal)).map((candidate) => this.detector.classify(candidate))
     const mode = request.mode ?? this.deps.config.models.routingMode
     const orchestrator = await this.orchestratorCandidate(request.orchestrator, all)
 
@@ -117,8 +178,13 @@ export class ModelRouter {
 
     if (mode === "follow") {
       if (!orchestrator) return { reason: "orchestrator model is unavailable in follow mode", candidates: all }
-      if (orchestrator.requiresApproval && !this.isCurrentSelection(orchestrator, request.orchestrator)) {
-        return { reason: "orchestrator model requires approval", candidates: all }
+      // The orchestrator ref always matches itself; comparing it to the request
+      // cannot decide approval. A paid orchestrator model must be blocked here.
+      if (orchestrator.requiresApproval) {
+        return {
+          reason: `orchestrator model ${orchestrator.ref.providerID}/${orchestrator.ref.id} requires approval: ${orchestrator.reason}`,
+          candidates: all,
+        }
       }
       return { candidate: orchestrator, reason: "follow mode: inherited orchestrator model", candidates: all }
     }
@@ -132,8 +198,22 @@ export class ModelRouter {
       return true
     })
 
-    const pool = mode === "custom" ? this.customPreferencePool(eligible) : eligible
-    const chosen = this.rank(pool, orchestrator)
+    if (mode === "custom") {
+      const preference = this.customPreferencePool(eligible)
+      // An unmatched preference is an explicit dead end, not permission to
+      // silently route to every other candidate.
+      if (preference.reason) return { reason: preference.reason, candidates: all }
+      const chosen = this.rank(preference.pool, orchestrator)
+      if (!chosen) {
+        return {
+          reason: "no eligible model available; ask the user to configure an eligible free, custom or approved paid model",
+          candidates: all,
+        }
+      }
+      return { candidate: chosen, reason: `selected ${chosen.ref.providerID}/${chosen.ref.id}: ${this.detector.explain(chosen)}`, candidates: all }
+    }
+
+    const chosen = this.rank(eligible, orchestrator)
 
     if (!chosen) {
       if (this.deps.config.models.fallbackToOrchestrator && orchestrator && !orchestrator.requiresApproval) {
@@ -147,13 +227,18 @@ export class ModelRouter {
     return { candidate: chosen, reason: `selected ${chosen.ref.providerID}/${chosen.ref.id}: ${this.detector.explain(chosen)}`, candidates: all }
   }
 
-  private customPreferencePool(candidates: ModelCandidate[]): ModelCandidate[] {
+  private customPreferencePool(candidates: ModelCandidate[]): { pool: ModelCandidate[]; reason?: string } {
     const policies = this.deps.config.models.providers
+    const configured = Object.values(policies).some((policy) => (policy.preferredModels?.length ?? 0) > 0)
+    if (!configured) return { pool: candidates }
     const preferred = candidates.filter((candidate) => {
       const names = policies[candidate.ref.providerID]?.preferredModels ?? []
       return names.includes("*") || names.includes(candidate.ref.id)
     })
-    return preferred.length > 0 ? preferred : candidates
+    if (preferred.length === 0) {
+      return { pool: [], reason: "custom mode: no eligible model matches configured preferredModels" }
+    }
+    return { pool: preferred }
   }
 
   private rank(candidates: ModelCandidate[], orchestrator?: ModelCandidate): ModelCandidate | undefined {
@@ -174,17 +259,14 @@ export class ModelRouter {
     return [...candidates].sort((left, right) => score(right) - score(left))[0]
   }
 
-  private isCurrentSelection(candidate: ModelCandidate, ref: ModelRef): boolean {
-    return candidate.ref.providerID === ref.providerID && candidate.ref.id === ref.id
-  }
-
   private async orchestratorCandidate(ref: ModelRef, all: ModelCandidate[]): Promise<ModelCandidate | undefined> {
-    return all.find((c) => c.ref.providerID === ref.providerID && c.ref.id === ref.id) ?? (await this.fallbackCandidate(ref))
+    const exact = all.find((c) => this.refMatches(ref, c.ref))
+    if (exact) return this.withVariant(exact, ref)
+    return this.fallbackCandidate(ref)
   }
 
   private async fallbackCandidate(ref: ModelRef): Promise<ModelCandidate | undefined> {
-    const model = this.registry.findModel(ref, await this.models())
-    return model ? this.registry.candidateFromModel(model, "orchestrator") : undefined
+    return this.fallbackFromModel(ref, "orchestrator")
   }
 
   private async models(): Promise<ModelInfoLike[]> {

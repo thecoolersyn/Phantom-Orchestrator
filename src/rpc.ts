@@ -30,6 +30,25 @@ export const Phantom = Rpc.define({
       input: { type: "object", properties: { before: { type: "number" } }, additionalProperties: false },
       output: { type: "object", properties: { removed: { type: "number" } }, required: ["removed"], additionalProperties: false },
     },
+    listCommunications: { input: empty, output: { type: "object", additionalProperties: true } },
+    listMessages: {
+      input: { type: "object", properties: { taskID: { type: "string" }, limit: { type: "number" } }, additionalProperties: false },
+      output: { type: "array", items: { type: "object", additionalProperties: true } },
+    },
+    listDisagreements: { input: empty, output: { type: "array", items: { type: "object", additionalProperties: true } } },
+    listFindings: {
+      input: { type: "object", properties: { taskID: { type: "string" }, tags: { type: "array", items: { type: "string" } } }, additionalProperties: false },
+      output: { type: "array", items: { type: "object", additionalProperties: true } },
+    },
+    resolveDisagreement: {
+      input: {
+        type: "object",
+        properties: { id: { type: "string" }, resolution: { type: "string" }, decidedBy: { type: "string" } },
+        required: ["id", "resolution"],
+        additionalProperties: false,
+      },
+      output: { type: "object", properties: { ok: { type: "boolean" } }, required: ["ok"], additionalProperties: false },
+    },
   },
   events: {
     activity: {

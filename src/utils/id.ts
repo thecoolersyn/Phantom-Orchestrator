@@ -2,7 +2,7 @@
 import { randomBytes, randomUUID } from "node:crypto"
 
 export function shortID(prefix = ""): string {
-  const id = randomBytes(6).toString("hex")
+  const id = randomBytes(16).toString("hex")
   return prefix ? `${prefix}-${id}` : id
 }
 

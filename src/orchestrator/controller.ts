@@ -4,6 +4,7 @@ import type {
   ModelRef,
   PhantomConfig,
   RoutingMode,
+  UsageRecord,
 } from "../core/types.js"
 import type { WorkerManager, CreateWorkerInput } from "../agents/worker-manager.js"
 import type { ActivityTracker } from "../monitoring/activity-tracker.js"
@@ -12,6 +13,7 @@ import type { ModelRouter } from "../routing/model-router.js"
 import type { TokenTracker } from "../usage/token-tracker.js"
 import type { AnyHistoryStore } from "../storage/database.js"
 import { shortID } from "../utils/id.js"
+import type { CommunicationBroker } from "../communication/broker.js"
 
 export interface ControllerDeps {
   config: PhantomConfig
@@ -20,6 +22,7 @@ export interface ControllerDeps {
   activity: ActivityTracker
   usage: TokenTracker
   store: AnyHistoryStore
+  broker?: CommunicationBroker
   now?: () => number
 }
 
@@ -35,6 +38,8 @@ export interface DelegateInput {
   files?: Array<{ path: string; mode?: "read" | "write" }>
   tokenBudget?: number
   maxRetries?: number
+  /** Enqueue silently; the worker starts when a concurrency slot frees. */
+  queueOnly?: boolean
 }
 
 export class OrchestratorController {
@@ -92,6 +97,7 @@ export class OrchestratorController {
       maxRetries: input.maxRetries,
       orchestratorSessionID: input.sessionID,
       orchestratorModel,
+      queueOnly: input.queueOnly,
     })
     return JSON.stringify({
       workerID: worker.workerID,
@@ -100,6 +106,11 @@ export class OrchestratorController {
       model: worker.model,
       message: "Worker created. Use orchestrator_list_workers or orchestrator_collect_results to monitor and collect.",
     })
+  }
+
+  /** Register a worker into the queue without emitting the creation activity burst. */
+  async queueAgent(input: DelegateInput): Promise<string> {
+    return this.delegate({ ...input, queueOnly: true })
   }
 
   async listWorkers(): Promise<string> {
@@ -124,9 +135,57 @@ export class OrchestratorController {
   }
 
   async terminateWorker(workerID: string): Promise<string> {
+    const detail = this.deps.manager.detail(workerID)
+    if (!detail) throw new Error(`Unknown worker ${workerID}`)
+    if (["completed", "failed", "cancelled"].includes(detail.status)) {
+      return JSON.stringify({ workerID, status: detail.status, unchanged: true })
+    }
     const ok = await this.deps.manager.cancel(workerID)
     if (!ok) throw new Error(`Unknown worker ${workerID}`)
     return JSON.stringify({ workerID, status: "cancelled" })
+  }
+
+  /** Orchestrator tools must not be callable from worker sessions. */
+  isOrchestratorSession(sessionID: string): boolean {
+    return !this.deps.manager.list().some((worker) => worker.sessionID === sessionID)
+  }
+
+  private scopedBreakdowns(records: readonly UsageRecord[]) {
+    type Bucket = { input: number; output: number; total: number; estimatedCost: number; reportedCost: number }
+    const bucket = (): Bucket => ({ input: 0, output: 0, total: 0, estimatedCost: 0, reportedCost: 0 })
+    const add = (target: Bucket, record: UsageRecord): void => {
+      target.input += record.input
+      target.output += record.output
+      target.total += record.total
+      target.reportedCost += record.reportedCost ?? 0
+      target.estimatedCost += record.estimatedCost ?? 0
+    }
+    const agents = new Map<string, Bucket>()
+    const models = new Map<string, { provider: string; model: string; bucket: Bucket }>()
+    for (const record of records) {
+      const agent = record.workerID ?? "orchestrator"
+      const agentBucket = agents.get(agent) ?? bucket()
+      add(agentBucket, record)
+      agents.set(agent, agentBucket)
+
+      const provider = record.providerID ?? "unknown"
+      const model = record.modelID ?? "unknown"
+      const key = `${provider}\u0000${model}`
+      const entry = models.get(key) ?? { provider, model, bucket: bucket() }
+      add(entry.bucket, record)
+      models.set(key, entry)
+    }
+    const finish = (value: Bucket) => ({
+      input: value.input,
+      output: value.output,
+      total: value.total,
+      cost: value.reportedCost + value.estimatedCost,
+      estimated: value.estimatedCost > 0 && value.reportedCost === 0,
+    })
+    return {
+      byAgent: [...agents.entries()].map(([id, value]) => ({ id, ...finish(value) })),
+      byModel: [...models.values()].map(({ provider, model, bucket: value }) => ({ provider, model, ...finish(value) })),
+    }
   }
 
   async getUsage(taskID?: string): Promise<string> {
@@ -135,8 +194,7 @@ export class OrchestratorController {
     return JSON.stringify({
       totals,
       budget: this.deps.usage.budget(taskID),
-      byAgent: this.deps.usage.byAgent(),
-      byModel: this.deps.usage.byModel(),
+      ...this.scopedBreakdowns(records),
       recordCount: records.length,
     })
   }
@@ -147,12 +205,14 @@ export class OrchestratorController {
     const sessionID = typeof data.sessionID === "string" ? data.sessionID : undefined
     if (!sessionID) return
     const worker = this.deps.manager.list().find((entry) => entry.sessionID === sessionID)
-    const taskID = worker?.taskID ?? this.tasksBySession.get(sessionID)
+    // Orchestrator usage before the first delegate still needs a task scope so
+    // per-task budgets and warnings apply from the first accounting event.
+    const taskID = worker?.taskID ?? this.taskID(sessionID)
 
     if (!worker) {
       if (event.type === "session.model.selected") {
         const model = data.model as ModelRef | undefined
-        if (model) this.noteModel(sessionID, { providerID: model.providerID, id: model.id })
+        if (model) this.noteModel(sessionID, { providerID: model.providerID, id: model.id, variant: model.variant })
       }
       if (event.type === "session.step.ended" && data.tokens) {
         const tokens = data.tokens as Record<string, unknown>
@@ -234,10 +294,58 @@ export class OrchestratorController {
         overall,
       },
       budgets: budget,
+      communications: this.deps.broker?.snapshot() ?? {
+        enabled: false,
+        channels: [],
+        conversations: [],
+        recentMessages: [],
+        unansweredRequests: [],
+        disagreements: [],
+        findings: [],
+        fileEvents: [],
+        stats: {
+          totalMessages: 0,
+          sentByAgent: {},
+          receivedByAgent: {},
+          activeConversations: 0,
+          pendingResponses: 0,
+          averageResponseMs: 0,
+          errors: 0,
+          communicationTokens: 0,
+        },
+      },
     }
   }
 
+  async listCommunications(): Promise<unknown> {
+    return this.deps.broker?.snapshot() ?? {}
+  }
+
+  async listMessages(taskID?: string, limit = 100): Promise<unknown[]> {
+    const all = this.deps.broker?.snapshot().recentMessages ?? []
+    return taskID ? all.filter((message) => message.taskID === taskID).slice(0, limit) : all.slice(0, limit)
+  }
+
+  async listDisagreements(): Promise<unknown[]> {
+    return this.deps.broker?.snapshot().disagreements ?? []
+  }
+
+  async listFindings(taskID?: string, tags?: string[]): Promise<unknown[]> {
+    if (!this.deps.broker || !taskID) return []
+    return this.deps.broker.queryFindings(taskID, { tags })
+  }
+
+  async resolveDisagreement(id: string, resolution: string, decidedBy = "orchestrator"): Promise<boolean> {
+    if (!this.deps.broker) return false
+    return this.deps.broker.resolveDisagreement(id, resolution, decidedBy)
+  }
+
   async clearActivity(before?: number): Promise<number> {
-    return this.deps.activity.clear({ before })
+    const removedMemory = this.deps.activity.clear({ before })
+    const removedStored = await this.deps.store.clear({
+      type: "activity",
+      ...(before !== undefined && { before }),
+    })
+    return Math.max(removedMemory, removedStored)
   }
 }

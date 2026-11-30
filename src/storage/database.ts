@@ -65,12 +65,21 @@ export class HistoryStore {
     if (!this.ready) throw new Error("HistoryStore is not initialized")
   }
 
+  /**
+   * Serialize all mutating operations. A failed operation rejects to its caller
+   * but never poisons the queue: later operations still run after it settles.
+   */
+  private enqueue(task: () => Promise<void>): Promise<void> {
+    const result = this.queue.then(task, task)
+    this.queue = result.catch(() => {})
+    return result
+  }
+
   async append<T>(type: string, data: T, id: string = randomUUID(), timestamp = Date.now()): Promise<StoredRecord<T>> {
     this.assertReady()
     const record: StoredRecord<T> = { id, type, timestamp, data }
     const line = `${JSON.stringify(record)}\n`
-    this.queue = this.queue.then(() => appendFile(this.path, line, { mode: 0o600 }))
-    await this.queue
+    await this.enqueue(() => appendFile(this.path, line, { mode: 0o600 }))
     return record
   }
 
@@ -105,26 +114,40 @@ export class HistoryStore {
   /** Remove history records, optionally by type and age. */
   async clear(options: { type?: string; before?: number } = {}): Promise<number> {
     this.assertReady()
-    const records = await this.read({ type: options.type })
-    const kept = options.before === undefined ? [] : records.filter((record) => record.timestamp >= options.before!)
-    const removed = records.length - kept.length
-    const temp = `${this.path}.${process.pid}.tmp`
-    await writeFile(temp, kept.reverse().map((record) => JSON.stringify(record)).join("\n") + (kept.length ? "\n" : ""), {
-      mode: 0o600,
+    let removed = 0
+    await this.enqueue(async () => {
+      // Read inside the queue so in-flight appends are included, not lost.
+      // Read *all* types: clearing activity must not drop usage history in the
+      // same file, and vice versa.
+      const records = await this.read()
+      const kept = records.filter(
+        (record) =>
+          (options.type !== undefined && record.type !== options.type) ||
+          (options.before !== undefined && record.timestamp >= options.before),
+      )
+      removed = records.length - kept.length
+      const temp = `${this.path}.${randomUUID()}.tmp`
+      await writeFile(temp, kept.reverse().map((record) => JSON.stringify(record)).join("\n") + (kept.length ? "\n" : ""), {
+        mode: 0o600,
+      })
+      await rename(temp, this.path)
     })
-    await rename(temp, this.path)
     return removed
   }
 
   /** Bound disk usage by dropping the oldest records. */
   async compact(): Promise<number> {
     this.assertReady()
-    const records = await this.read({ limit: this.maxRecords })
-    const text = records.reverse().map((record) => JSON.stringify(record)).join("\n")
-    const temp = `${this.path}.${process.pid}.tmp`
-    await writeFile(temp, text ? `${text}\n` : "", { mode: 0o600 })
-    await rename(temp, this.path)
-    return records.length
+    let count = 0
+    await this.enqueue(async () => {
+      const records = await this.read({ limit: this.maxRecords })
+      const text = records.reverse().map((record) => JSON.stringify(record)).join("\n")
+      const temp = `${this.path}.${randomUUID()}.tmp`
+      await writeFile(temp, text ? `${text}\n` : "", { mode: 0o600 })
+      await rename(temp, this.path)
+      count = records.length
+    })
+    return count
   }
 
   async removeFile(): Promise<void> {
@@ -159,10 +182,12 @@ export class MemoryHistoryStore {
   }
   async clear(options: { type?: string; before?: number } = {}): Promise<number> {
     const before = this.records.length
+    // Keep records outside the requested type and, when bounded by age, the
+    // recent ones (>= before), matching the file-backed store's semantics.
     this.records = this.records.filter(
       (record) =>
         (options.type !== undefined && record.type !== options.type) ||
-        (options.before !== undefined && record.timestamp < options.before),
+        (options.before !== undefined && record.timestamp >= options.before),
     )
     return before - this.records.length
   }

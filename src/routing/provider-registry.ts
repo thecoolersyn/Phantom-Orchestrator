@@ -10,6 +10,8 @@ export interface ModelInfoLike {
   id: string
   modelID?: string
   providerID: string
+  /** Optional OpenCode model variant; preserved when a ref is created. */
+  variant?: string
   name?: string
   enabled?: boolean
   status?: string
@@ -44,7 +46,49 @@ export interface ProviderSnapshot {
 }
 
 export function asRef(model: ModelInfoLike, variant?: string): ModelRef {
-  return { providerID: model.providerID, id: model.id, variant }
+  return { providerID: model.providerID, id: model.id, variant: variant ?? model.variant }
+}
+
+export interface MaxCostRates {
+  input: number
+  output: number
+  cacheRead?: number
+  cacheWrite?: number
+}
+
+/**
+ * The advertised price and free detection must agree: take the maximum of
+ * every cost tier for each rate, including cache rates. A multi-tier model
+ * with one zero-cost tier must never be scored as free while any tier charges
+ * money (a cache-only charge counts as money too).
+ *
+ * Shared with PricingRegistry so catalog pricing and routing cannot drift.
+ */
+export function maxCostRates(tiers: ReadonlyArray<ModelCostTier | undefined>): MaxCostRates {
+  let input = 0
+  let output = 0
+  let cacheRead: number | undefined
+  let cacheWrite: number | undefined
+  for (const tier of tiers) {
+    if (!tier) continue
+    if (Number.isFinite(tier.input)) input = Math.max(input, tier.input)
+    if (Number.isFinite(tier.output)) output = Math.max(output, tier.output)
+    const read = tier.cache?.read
+    const write = tier.cache?.write
+    if (typeof read === "number" && Number.isFinite(read)) {
+      cacheRead = cacheRead === undefined ? read : Math.max(cacheRead, read)
+    }
+    if (typeof write === "number" && Number.isFinite(write)) {
+      cacheWrite = cacheWrite === undefined ? write : Math.max(cacheWrite, write)
+    }
+  }
+  return { input, output, cacheRead, cacheWrite }
+}
+
+/** True when no tier charges for input, output, cache reads or cache writes. */
+export function tiersAreFree(tiers: ReadonlyArray<ModelCostTier | undefined>): boolean {
+  const rates = maxCostRates(tiers)
+  return rates.input === 0 && rates.output === 0 && (rates.cacheRead ?? 0) === 0 && (rates.cacheWrite ?? 0) === 0
 }
 
 export class ProviderRegistry {
@@ -105,15 +149,30 @@ export class ProviderRegistry {
     return models.find((m) => m.providerID === ref.providerID && m.id === ref.id)
   }
 
+  /** True only when discovery exposes the provider and neither policy nor activation disabled it. */
+  async isAvailable(providerID: string): Promise<boolean> {
+    const snapshot = (await this.providers()).find((provider) => provider.id === providerID)
+    return !!snapshot && snapshot.available && snapshot.policy.disabled !== true
+  }
+
   policyFor(providerID: string): ProviderPolicy {
     return this.config.models.providers[providerID] ?? {}
   }
 
-  async candidateFromModel(model: ModelInfoLike, source: ModelCandidate["source"]): Promise<ModelCandidate> {
+  async candidateFromModel(
+    model: ModelInfoLike,
+    source: ModelCandidate["source"],
+    variant?: string,
+  ): Promise<ModelCandidate> {
     const policy = this.policyFor(model.providerID)
     const tiers = model.cost ?? []
-    const costs = tiers.map((tier) => [tier.input, tier.output] as const)
-    const free = !policy.subscription && costs.every(([input, output]) => input === 0 && output === 0) && tiers.length > 0
+    const rates = maxCostRates(tiers)
+    // Free detection and the advertised price come from the same max-across-
+    // tiers rule, including cache rates. A single zero-cost tier never makes a
+    // multi-tier model free.
+    const free = !policy.subscription && tiers.length > 0 && tiersAreFree(tiers)
+    const inputPerMillion = tiers.length > 0 ? rates.input : undefined
+    const outputPerMillion = tiers.length > 0 ? rates.output : undefined
     const billing: ModelCandidate["billing"] = policy.subscription
       ? "subscription"
       : tiers.length === 0
@@ -124,7 +183,7 @@ export class ProviderRegistry {
     const paid = !free && billing !== "subscription"
     const allowPaid = policy.allowPaid === true || this.config.orchestration.requireUserApprovalForPaidModels === false
     return {
-      ref: asRef(model),
+      ref: asRef(model, variant),
       name: model.name ?? model.id,
       source,
       billing,
@@ -132,8 +191,8 @@ export class ProviderRegistry {
       tools: model.capabilities?.tools ?? true,
       contextWindow: model.limit?.context ?? 0,
       maxOutput: model.limit?.output ?? 0,
-      inputPerMillion: tiers[0]?.input,
-      outputPerMillion: tiers[0]?.output,
+      inputPerMillion,
+      outputPerMillion,
       requiresApproval: paid && !allowPaid,
       reason: free ? "free model" : billing === "subscription" ? "subscription entitlement" : "paid API model",
     }

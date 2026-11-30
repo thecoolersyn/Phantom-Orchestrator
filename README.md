@@ -6,13 +6,13 @@ A model-directed, multi-agent orchestration plugin for [OpenCode](https://openco
 
 ## Status
 
-Verified against OpenCode v2.4.2 on macOS:
+Verified against OpenCode v2.4.3 on macOS:
 
 - Loads as an independent local plugin with `server`, `tui`, and `rpc` features active.
 - Registers the hidden `phantom.worker` subagent and all eight `orchestrator_*` tools.
 - RPC dashboard snapshot responds over OpenCode's own API.
 - No OpenCode installation files are patched, replaced, or required to be modified.
-- `npm run typecheck` and `npm test` (38 tests) pass with mocked providers — no API credits consumed.
+- `npm run typecheck` and `npm test` (114 tests) pass with mocked providers — no API credits consumed.
 
 ## Architecture
 
@@ -105,12 +105,13 @@ State/history is stored under `$XDG_STATE_HOME/phantom-orchestrator` (macOS/Linu
   "enabled": true,
   "orchestration": {
     "mode": "automatic",
-    "maxWorkers": 5,
+    "maxWorkers": 25,
     "parallelExecution": true,
     "allowDynamicWorkers": true,
     "requireUserApprovalForPaidModels": true,
     "maxRetries": 1,
-    "workerAgent": "phantom.worker"
+    "workerAgent": "phantom.worker",
+    "maxRetainedWorkers": 200
   },
   "models": {
     "routingMode": "automatic",
@@ -155,6 +156,16 @@ State/history is stored under `$XDG_STATE_HOME/phantom-orchestrator` (macOS/Linu
     "redactSecrets": true,
     "shareContextOnlyWhenRequested": true,
     "allowDestructiveTools": false
+  },
+  "communication": {
+    "enabled": true,
+    "maxMessagesPerTask": 500,
+    "maxMessageChars": 8000,
+    "rateLimitPerMinute": 30,
+    "maxThreadDepth": 12,
+    "deliveryRetries": 3,
+    "deliveryTimeoutMs": 3000,
+    "maxCollaborationDepth": 4
   }
 }
 ```
@@ -187,6 +198,7 @@ All tools are namespaced as `orchestrator_*` and are optional:
 |---|---|
 | `orchestrator_delegate` | Create one worker with a focused task, context, file claims, dependencies, and optional model. |
 | `orchestrator_spawn_worker` | Same creation path, for launching several workers in parallel. |
+| `orchestrator_queue_agent` | Enqueue a worker silently; the queue is unbounded and dispatch happens as concurrency slots free (default cap 25). |
 | `orchestrator_list_workers` | List all workers with status, model, usage, and progress. |
 | `orchestrator_get_worker_status` | Full observable detail: activity, tools, usage, errors, result. |
 | `orchestrator_send_message` | Send extra direction to a running worker. |
@@ -196,17 +208,40 @@ All tools are namespaced as `orchestrator_*` and are optional:
 
 Example orchestrator decision: a straightforward question is answered directly; an audit request may become several workers (security, performance, tests) with eligible models; overlapping file claims put later workers in patch-only mode so the orchestrator integrates diffs.
 
+## Agent collaboration
+
+Workers are not isolated. Every worker gets real `agent_*` tools (namespaced `agent`) and can initiate collaboration without orchestrator relay:
+
+| Tool | Purpose |
+|---|---|
+| `agent_send_message` | Direct one-to-one message, persisted and injected into the recipient's session. |
+| `agent_broadcast_message` | Broadcast to all task peers or one shared channel. |
+| `agent_list_peers` | Discover active peers and shared channels. |
+| `agent_get_messages` | Retrieve asynchronous messages addressed to this worker. |
+| `agent_request_assistance` | Ask another worker for help. |
+| `agent_reply_to_request` | Reply in a thread; response times are tracked. |
+| `agent_share_finding` | Publish a finding to task-scoped shared knowledge. |
+| `agent_propose_change` | Propose an alternative; conflicting proposals are preserved and escalated. |
+| `agent_request_review` | Request a code or reasoning review from a peer. |
+| `agent_announce_files` / `agent_release_files` | Announce and release file ownership. |
+| `agent_report_conflict` | Report a conflicting file claim. |
+| `agent_share_patch` | Share a unified diff for review. |
+
+Each task gets six shared channels: `general`, `research`, `architecture`, `implementation`, `review`, `debugging`. The orchestrator can create more channels. Workers cannot see other tasks' channels or private contexts; private context never becomes globally accessible. Disagreements are recorded with both proposals, evidence, and reviewer input — the orchestrator makes the final decision via `phantom.resolveDisagreement`. File intent, claims, releases, conflicts, and patch sharing are recorded as coordination events, complementing the existing patch-only file-claim rules.
+
+Messages are persisted in the same JSONL history under type `communication`, with task scoping, size/rate/duplicate/thread limits, delivery retries, timeouts, loop detection, and a per-task message budget. Communication metrics are tracked separately from token usage; reported token counts on messages contribute to `communicationTokens`. Only the orchestrator can create workers or change task boundaries — workers cannot spawn workers.
+
 ## Unified dashboard
 
 OpenCode v2 supports native TUI extensions, so the dashboard uses a **TUI route** rather than an unsupported GUI hack or external server.
 
 - Run `/phantom` (or find **Phantom Orchestrator: unified agent dashboard** in the command palette) to open it.
-- It shows: totals and progress; a live worker table (ID, task, model, provider, status, progress, input/output/total tokens, cost, duration); a live activity feed with timestamps and worker IDs; per-worker detail (task, tools, usage, errors, result); and usage by model.
+- It shows: totals and progress; a live worker table (ID, task, model, provider, status, progress, input/output/total tokens, cost, duration); a live activity feed with timestamps and worker IDs; per-worker detail (task, tools, usage, errors, result); usage by model; and an **Agent Communications** section with channels, conversations, recent messages, unanswered requests, disagreements, findings, file events, and a live communication graph.
 - Status indicators: Queued, Initializing, Running, Waiting for tool, Waiting for orchestrator, Completed, Failed, Cancelled.
 - Only observable actions, tool calls, status, and explicitly reported explanations are shown. **Private chain-of-thought is never displayed or claimed.**
 - The dashboard polls state and subscribes to live `activity`/`updated` RPC events; a `PHANTOM:<n>` status chip is also added to the home footer.
 
-For external clients, the RPC contract is importable from `opencode-phantom-orchestrator/rpc` (`phantom.snapshot`, `listWorkers`, `workerDetail`, `listActivity`, `listUsage`, `getConfig`, `clearActivity`; events `activity` and `updated`). The dashboard binds to `127.0.0.1` through OpenCode's own API — it does not expose a separate public endpoint.
+For external clients, the RPC contract is importable from `opencode-phantom-orchestrator/rpc` (`phantom.snapshot`, `listWorkers`, `workerDetail`, `listActivity`, `listUsage`, `getConfig`, `clearActivity`, `listCommunications`, `listMessages`, `listDisagreements`, `listFindings`, `resolveDisagreement`; events `activity` and `updated`). The dashboard binds to `127.0.0.1` through OpenCode's own API — it does not expose a separate public endpoint.
 
 ## Privacy and security
 

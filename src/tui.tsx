@@ -1,17 +1,57 @@
 import { Plugin, usePlugin } from "@opencode/plugin/tui"
-import { For, Show, createSignal, onCleanup, onMount } from "solid-js"
+import { For, Show, createEffect, createSignal, onCleanup, onMount } from "solid-js"
 import type { ActivityEvent, DashboardSnapshot, WorkerDetail } from "./core/types.js"
-import { formatDuration, formatMoney, statusColor } from "./dashboard/formatters.js"
+import {
+  agentActivityLines,
+  channelLine,
+  communicationGraphLines,
+  communicationStatsLine,
+  conversationLine,
+  deliveryStatusColor,
+  disagreementLine,
+  fileEventLine,
+  findingLine,
+  formatDuration,
+  formatMoney,
+  messageLine,
+  messageTypeColor,
+  statusColor,
+} from "./dashboard/formatters.js"
 import { Phantom } from "./rpc.js"
 
-function Dashboard() {
+function Dashboard(props: { routeWorkerID?: string }) {
   const context = usePlugin()
   const [snapshot, setSnapshot] = createSignal<DashboardSnapshot | undefined>()
-  const [selected, setSelected] = createSignal<string | undefined>()
+  const [selected, setSelected] = createSignal<string | undefined>(props.routeWorkerID)
   const [detail, setDetail] = createSignal<WorkerDetail | undefined>()
   const [error, setError] = createSignal<string | undefined>()
 
   const rpc = () => context.client.rpc(Phantom)
+
+  // Monotonic request token: only the newest workerDetail response may update
+  // the panel. A late response for a previous selection must never win.
+  let detailRequest = 0
+
+  const clearSelection = () => {
+    detailRequest++
+    setSelected(undefined)
+    setDetail(undefined)
+  }
+
+  const loadDetail = async (workerID: string) => {
+    const request = ++detailRequest
+    try {
+      const next = (await rpc().workerDetail({ workerID })) as unknown as WorkerDetail
+      if (request === detailRequest && selected() === workerID) setDetail(next)
+    } catch {
+      if (request === detailRequest) setDetail(undefined)
+    }
+  }
+
+  const selectWorker = (workerID: string) => {
+    setSelected(workerID)
+    void loadDetail(workerID)
+  }
 
   const load = async () => {
     try {
@@ -19,19 +59,26 @@ function Dashboard() {
       setSnapshot(next)
       setError(undefined)
       const current = selected()
-      if (current && !next.workers.some((worker) => worker.workerID === current)) setSelected(undefined)
+      // A worker that disappeared must not leave a stale detail panel behind.
+      if (current && !next.workers.some((worker) => worker.workerID === current)) clearSelection()
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause))
     }
   }
 
-  const loadDetail = async (workerID: string) => {
-    try {
-      setDetail((await rpc().workerDetail({ workerID })) as unknown as WorkerDetail)
-    } catch {
+  // Route data from `/phantom <id>` arrives through the page render input and
+  // is forwarded here as a reactive prop. Handling it in an effect (instead of
+  // only in onMount) also covers re-navigation to this page with a new ID.
+  createEffect(() => {
+    const workerID = props.routeWorkerID
+    if (workerID) {
+      setSelected(workerID)
       setDetail(undefined)
+      void loadDetail(workerID)
+    } else {
+      clearSelection()
     }
-  }
+  })
 
   onMount(() => {
     void load()
@@ -54,6 +101,7 @@ function Dashboard() {
   const fg = () => context.theme.text.base
   const dim = () => context.theme.text.muted ?? context.theme.text.base
   const data = () => snapshot()
+  const comm = () => data()?.communications
   const activity = (): ActivityEvent[] => data()?.activity ?? []
   const currentDetail = () => detail()
 
@@ -96,10 +144,7 @@ function Dashboard() {
               {(worker) => (
                 <text
                   fg={statusColor(worker.status)}
-                  onMouseDown={() => {
-                    setSelected(worker.workerID)
-                    void loadDetail(worker.workerID)
-                  }}
+                  onMouseDown={() => selectWorker(worker.workerID)}
                 >
                   {`${worker.workerID.padEnd(18)} ${worker.model.slice(0, 22).padEnd(23)} ${worker.status.padEnd(14)} ${String(worker.total).padEnd(8)} ${formatMoney(worker.cost, worker.costEstimated).padEnd(8)} ${formatDuration(worker.durationMs).padEnd(9)} ${worker.progress}%`}
                 </text>
@@ -159,6 +204,71 @@ function Dashboard() {
             )}
           </For>
         </box>
+
+        <box flexDirection="column" gap={0}>
+          <text fg={fg()}>
+            {"AGENT COMMUNICATIONS"}
+          </text>
+          <Show when={comm()} fallback={<text fg={dim()}>No communication snapshot available.</text>}>
+            {(communications) => (
+              <box flexDirection="column" gap={0}>
+                <text fg={dim()}>
+                  {`${communications().enabled ? "ENABLED" : "DISABLED"}  ${communicationStatsLine(communications().stats)}`}
+                </text>
+                <box flexDirection="row" gap={2}>
+                  <box width={64} flexDirection="column" gap={0}>
+                    <text fg={dim()}>{"ACTIVE AGENTS (sent / received)"}</text>
+                    <For each={agentActivityLines(communications().stats)}>
+                      {(line) => <text fg={fg()}>{line}</text>}
+                    </For>
+
+                    <text fg={dim()}>{"CHANNELS"}</text>
+                    <For each={communications().channels.slice(0, 6)} fallback={<text fg={dim()}>{"No channels yet."}</text>}>
+                      {(channel) => <text fg={fg()}>{channelLine(channel)}</text>}
+                    </For>
+
+                    <text fg={dim()}>{"CONVERSATIONS"}</text>
+                    <For each={communications().conversations.slice(0, 5)} fallback={<text fg={dim()}>{"None."}</text>}>
+                      {(conversation) => <text fg={fg()}>{conversationLine(conversation)}</text>}
+                    </For>
+
+                    <text fg={dim()}>{"COMMUNICATION GRAPH (edges from conversations)"}</text>
+                    <For each={communicationGraphLines(communications().conversations)}>
+                      {(line) => <text fg={fg()}>{line}</text>}
+                    </For>
+                  </box>
+
+                  <box flexDirection="column" gap={0}>
+                    <text fg={dim()}>{"RECENT MESSAGES (time from→to type task status body)"}</text>
+                    <For each={communications().recentMessages.slice(0, 10)} fallback={<text fg={dim()}>{"No messages yet."}</text>}>
+                      {(message) => <text fg={deliveryStatusColor(message.status)}>{messageLine(message)}</text>}
+                    </For>
+
+                    <text fg={dim()}>{"UNANSWERED REQUESTS"}</text>
+                    <For each={communications().unansweredRequests.slice(0, 5)} fallback={<text fg={dim()}>{"None."}</text>}>
+                      {(message) => <text fg={messageTypeColor(message.type)}>{messageLine(message)}</text>}
+                    </For>
+
+                    <text fg={dim()}>{"DISAGREEMENTS"}</text>
+                    <For each={communications().disagreements.slice(0, 5)} fallback={<text fg={dim()}>{"None."}</text>}>
+                      {(disagreement) => <text fg={fg()}>{disagreementLine(disagreement)}</text>}
+                    </For>
+
+                    <text fg={dim()}>{"SHARED FINDINGS"}</text>
+                    <For each={communications().findings.slice(0, 5)} fallback={<text fg={dim()}>{"None."}</text>}>
+                      {(finding) => <text fg={fg()}>{findingLine(finding)}</text>}
+                    </For>
+
+                    <text fg={dim()}>{"FILE COORDINATION EVENTS"}</text>
+                    <For each={communications().fileEvents.slice(0, 5)} fallback={<text fg={dim()}>{"None."}</text>}>
+                      {(event) => <text fg={fg()}>{fileEventLine(event)}</text>}
+                    </For>
+                  </box>
+                </box>
+              </box>
+            )}
+          </Show>
+        </box>
       </Show>
     </box>
   )
@@ -169,7 +279,14 @@ export default Plugin.define({
   setup(context) {
     const unregister = context.ui.router.register({
       name: "phantom.dashboard",
-      render: () => <Dashboard />,
+      // The router passes slash-command route data to `render` as `input.data`.
+      // `/phantom <id>` therefore becomes a reactive `routeWorkerID` prop that
+      // selects and loads that worker's detail in the dashboard.
+      render: (input) => (
+        <Dashboard
+          routeWorkerID={typeof input.data?.workerID === "string" ? input.data.workerID : undefined}
+        />
+      ),
     })
 
     context.keymap.layer(() => ({
@@ -197,7 +314,9 @@ export default Plugin.define({
           const refresh = async () => {
             try {
               const snapshot = (await context.client.rpc(Phantom).snapshot({})) as unknown as DashboardSnapshot
-              setActive(snapshot.overview.activeAgents - 1)
+              // The orchestrator itself is counted in snapshot.activeAgents; clamp
+              // so a zero/absent orchestrator can never show a negative footer.
+              setActive(Math.max(0, snapshot.overview.activeAgents - 1))
             } catch {
               setActive(0)
             }

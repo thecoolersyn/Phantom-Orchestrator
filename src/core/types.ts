@@ -5,6 +5,13 @@
  * state can be serialized to its own JSON/JSONL store and sent over RPC.
  */
 
+import type {
+  CommunicationConfig,
+  CommunicationSnapshot,
+} from "../communication/types.js"
+
+export type { CommunicationConfig, CommunicationSnapshot } from "../communication/types.js"
+
 export type RoutingMode = "follow" | "automatic" | "custom" | "manual"
 
 export type WorkerStatus =
@@ -100,6 +107,10 @@ export type ActivityKind =
   | "budget.blocked"
   | "conflict.detected"
   | "message.sent"
+  | "collaboration.message"
+  | "collaboration.disagreement"
+  | "collaboration.finding"
+  | "collaboration.file"
   | "orchestration.info"
 
 export interface ActivityEvent {
@@ -224,6 +235,7 @@ export interface DashboardSnapshot {
     overall: UsageTotals
   }
   budgets: BudgetState
+  communications: CommunicationSnapshot
 }
 
 export interface PhantomRouterConfig {
@@ -275,6 +287,8 @@ export interface PhantomConfig {
     requireUserApprovalForPaidModels: boolean
     maxRetries: number
     workerAgent: string
+    /** Keep at most this many terminal workers in memory; older ones remain in history. */
+    maxRetainedWorkers: number
   }
   models: {
     routingMode: RoutingMode
@@ -296,7 +310,10 @@ export interface PhantomConfig {
     maxConcurrentWorkers: number | null
     dailyCostLimit: number | null
     monthlyCostLimit: number | null
-    pricingOverrides: Record<string, { inputPerMillion: number; outputPerMillion: number }>
+    pricingOverrides: Record<
+      string,
+      { inputPerMillion: number; outputPerMillion: number; cacheReadPerMillion?: number; cacheWritePerMillion?: number }
+    >
   }
   dashboard: {
     enabled: boolean
@@ -315,4 +332,5 @@ export interface PhantomConfig {
     shareContextOnlyWhenRequested: boolean
     allowDestructiveTools: boolean
   }
+  communication: CommunicationConfig
 }

@@ -3,16 +3,84 @@
  * The plugin never stores API keys or provider headers.
  */
 
-const SECRET_KEY = /(api[_-]?key|authorization|access[_-]?token|refresh[_-]?token|secret|passwd|password|credential)/i
-const SECRET_VALUE = /(sk-[a-z0-9_-]{8,}|ghp_[a-z0-9]{8,}|gho_[a-z0-9]{8,}|xox[baprs]-[a-z0-9-]{8,}|Bearer\s+[^\s]+)/gi
+const SECRET_KEY_NAME = /(api[_-]?key|authorization|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|auth[_-]?token|session[_-]?token|secret|passwd|password|credential|token|cookie|set-cookie)/i
+
+/** Tokens that look like credentials even when they appear without a key label. */
+const SECRET_VALUE = new RegExp(
+  [
+    "\\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{8,}", // Stripe secret / restricted keys
+    "\\bglpat-[A-Za-z0-9_-]{8,}", // GitLab personal access tokens
+    "\\beyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+", // JWTs (header.payload.signature)
+    "\\b(?:sk-[a-z0-9_-]{8,}|ghp_[a-z0-9]{8,}|gho_[a-z0-9]{8,}|ghs_[a-z0-9]{8,})",
+    "\\bgithub_pat_[A-Za-z0-9_]{10,}",
+    "\\bnpm_[A-Za-z0-9]{12,}",
+    "\\bAKIA[A-Z0-9]{12,}",
+    "\\bAIza[A-Za-z0-9_-]{20,}",
+    "\\bxox[baprs]-[a-z0-9-]{8,}",
+    "\\bBearer\\s+[^\\s]+",
+    "\\bBasic\\s+[A-Za-z0-9+/=]{8,}",
+  ].join("|"),
+  "gi",
+)
+
+/**
+ * Label part of a `key=value` / `key: value` pair. The optional word/underscore/
+ * hyphen prefix lets compound and prefixed labels (`client_secret`, `db_password`,
+ * `my_api_key`, `github_token`, `X-Api-Key`, ...) match instead of failing on a
+ * leading `\\b` boundary. Prose is still safe: an assignment needs a `=`/`:`
+ * separator directly after the label.
+ */
+const SECRET_LABEL = [
+  "(?:[A-Za-z0-9_-]*)?",
+  "(?:",
+  [
+    "client[_-]?secret",
+    "session[_-]?token",
+    "refresh[_-]?token",
+    "access[_-]?token",
+    "private[_-]?key",
+    "auth[_-]?token",
+    "authorization",
+    "api[_-]?key",
+    "credential",
+    "password",
+    "passwd",
+    "secret",
+    "token",
+    "set-cookie",
+    "cookie",
+  ].join("|"),
+  ")",
+].join("")
+
+/** Match the whole `key=value` / `key: value` pair, never just the label. */
+const SECRET_ASSIGNMENT = new RegExp(
+  [
+    SECRET_LABEL,
+    "[\"']?\\s*[=:]\\s*",
+    // Never rematch a marker we (or a caller) already inserted -> no `[redacted]]`.
+    "(?!\\[redacted\\])",
+    // Quoted values, scheme credentials that contain a space, then generic values.
+    "(?:\"[^\"]*\"|'[^']*'|(?:Bearer|Basic)\\s+[^\\s]+|[^\\s,;)\\]}]+)",
+  ].join(""),
+  "gi",
+)
 
 const MAX_DETAIL = 2000
+
+/** True when a field/header name conventionally carries a credential. */
+export function isSecretKeyName(key: string): boolean {
+  return SECRET_KEY_NAME.test(key)
+}
 
 export function redact(text: string, enabled = true): string {
   let value = String(text)
   if (!enabled) return truncate(value)
+  // Assignments first: a labelled pair is replaced as a whole. The lookahead
+  // above keeps an already-redacted value from being matched a second time.
+  value = value.replace(SECRET_ASSIGNMENT, "[redacted]")
+  // Then unlabelled credential formats that need no `key=` label.
   value = value.replace(SECRET_VALUE, "[redacted]")
-  value = value.replace(SECRET_KEY, "[redacted-key]")
   return truncate(value)
 }
 

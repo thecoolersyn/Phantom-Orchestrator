@@ -18,6 +18,8 @@ import { HistoryStore } from "./storage/database.js"
 import { jsonSafe } from "./utils/json.js"
 import { CostCalculator } from "./usage/cost-calculator.js"
 import { TokenTracker } from "./usage/token-tracker.js"
+import { CommunicationBroker } from "./communication/broker.js"
+import { createAgentCommunicationTools } from "./communication/tools.js"
 
 function sessionPort(ctx: Context): SessionPort {
   return {
@@ -59,14 +61,31 @@ function sessionPort(ctx: Context): SessionPort {
   }
 }
 
+/** OpenCode client APIs return `{ location, data }` envelopes; tolerate bare arrays too. */
+function unwrapList<T>(value: unknown): readonly T[] {
+  if (Array.isArray(value)) return value as readonly T[]
+  if (value && typeof value === "object" && "data" in value) {
+    const data = (value as { data?: unknown }).data
+    if (Array.isArray(data)) return data as readonly T[]
+  }
+  return []
+}
+
+function unwrapOne<T>(value: unknown): T | undefined {
+  if (value && typeof value === "object" && "data" in value) {
+    return (value as { data?: T }).data ?? undefined
+  }
+  return (value as T | undefined) ?? undefined
+}
+
 function discoveryPort(ctx: Context): DiscoveryPort {
   return {
     model: {
-      list: async () => (await ctx.model.list()) as unknown as readonly ModelInfoLike[],
-      default: async () => (await ctx.model.default()) as unknown as ModelInfoLike | null,
+      list: async () => unwrapList<ModelInfoLike>(await ctx.model.list()),
+      default: async () => unwrapOne<ModelInfoLike>(await ctx.model.default()) ?? null,
     },
     provider: {
-      list: async () => (await ctx.provider.list()) as unknown as readonly ProviderInfoLike[],
+      list: async () => unwrapList<ProviderInfoLike>(await ctx.provider.list()),
     },
   }
 }
@@ -123,13 +142,56 @@ export default Plugin.define({
       usage,
       router,
     })
-    const controller = new OrchestratorController({ config, manager, router, activity, usage, store })
+    const broker = new CommunicationBroker({
+      config,
+      store,
+      listPeers: () =>
+        manager.list().map((worker) => ({
+          workerID: worker.workerID,
+          taskID: worker.taskID,
+          status: worker.status,
+          sessionID: worker.sessionID,
+        })),
+      deliver: async (workerID, message) => {
+        try {
+          await manager.sendMessage(workerID, `[agent message from ${message.from} in #${message.channel}] ${message.body}`)
+          return true
+        } catch {
+          return false
+        }
+      },
+      onActivity: (message, detail) => {
+        void activity.emit({ kind: "collaboration.message", message, detail }).catch(() => {})
+      },
+      onOrchestratorNotice: (message) => {
+        void activity.emit({ kind: "collaboration.disagreement", message }).catch(() => {})
+      },
+    })
+    await broker.init()
+
+    const controller = new OrchestratorController({ config, manager, router, activity, usage, store, broker })
 
     const disposers: Array<{ dispose(): Promise<void> }> = []
-    const workerAgentID = config.orchestration.workerAgent
 
+    // AgentEditor can only update existing agents; it cannot create one. If the
+    // configured worker agent is not registered by the host, fall back to an
+    // existing hidden subagent so worker sessions still get the guardrail.
     const agentRegistration = await ctx.agent.transform((editor) => {
-      editor.update(workerAgentID, (agent) => {
+      let id = config.orchestration.workerAgent
+      if (!editor.get(id)) {
+        const configured = id
+        const fallback =
+          editor.list().find((agent) => agent.mode === "subagent" && agent.hidden) ??
+          editor.list().find((agent) => agent.mode === "subagent")
+        if (fallback) {
+          id = fallback.id
+          config.orchestration.workerAgent = id
+          console.warn(`[phantom-orchestrator] worker agent ${configured} missing; using ${id}`)
+        } else {
+          console.warn(`[phantom-orchestrator] worker agent ${id} is not registered; worker isolation cannot be enforced`)
+        }
+      }
+      editor.update(id, (agent) => {
         agent.description = WORKER_AGENT_DESCRIPTION
         agent.mode = "subagent"
         agent.hidden = true
@@ -137,6 +199,7 @@ export default Plugin.define({
       })
     })
     disposers.push(agentRegistration)
+    const workerAgentID = config.orchestration.workerAgent
 
     const registration = customModels.registrations().filter((entry) => entry.baseURL && entry.hasCredential)
     if (registration.length > 0) {
@@ -191,6 +254,19 @@ export default Plugin.define({
       for (const definition of toolDefinitions) editor.add(definition as never)
     })
     disposers.push(toolRegistration)
+
+    const agentToolDefinitions = createAgentCommunicationTools({
+      broker,
+      resolveWorker: (sessionID) => manager.identityForSession(sessionID),
+    })
+    const agentToolRegistration = await ctx.tool.transform((editor) => {
+      editor.namespace({
+        name: "agent",
+        description: "Direct worker-to-worker communication, shared channels and collaboration.",
+      })
+      for (const definition of agentToolDefinitions) editor.add(definition as never)
+    })
+    disposers.push(agentToolRegistration)
 
     const contextHook = await ctx.session.hook("context", (event) => {
       const selected = event.model
@@ -261,12 +337,60 @@ export default Plugin.define({
         const before = (input as Record<string, unknown>).before
         return jsonSafe({ removed: await controller.clearActivity(typeof before === "number" ? before : undefined) }) as never
       },
+      listCommunications: async () => jsonSafe(await controller.listCommunications()) as never,
+      listMessages: async (input) => {
+        const raw = input as Record<string, unknown>
+        return jsonSafe(
+          await controller.listMessages(
+            typeof raw.taskID === "string" ? raw.taskID : undefined,
+            typeof raw.limit === "number" ? raw.limit : 100,
+          ),
+        ) as never
+      },
+      listDisagreements: async () => jsonSafe(await controller.listDisagreements()) as never,
+      listFindings: async (input) => {
+        const raw = input as Record<string, unknown>
+        return jsonSafe(
+          await controller.listFindings(
+            typeof raw.taskID === "string" ? raw.taskID : undefined,
+            Array.isArray(raw.tags) ? (raw.tags as string[]) : undefined,
+          ),
+        ) as never
+      },
+      resolveDisagreement: async (input) => {
+        const raw = input as Record<string, unknown>
+        const ok = await controller.resolveDisagreement(
+          String(raw.id ?? ""),
+          String(raw.resolution ?? ""),
+          typeof raw.decidedBy === "string" ? raw.decidedBy : undefined,
+        )
+        return jsonSafe({ ok }) as never
+      },
     })
     disposers.push(rpcRegistration)
 
-    const unsubscribeActivity = activity.onEvent((event) => {
-      void rpcRegistration.events.emit("activity", { id: event.id, message: event.message }).catch(() => {})
+    // Coalesce activity into one batched RPC notification. With many workers,
+    // emitting two events per activity floods the host UI and makes the whole
+    // editor sluggish; the dashboard only needs a refresh signal.
+    let rpcFlushScheduled = false
+    let pendingActivity: Array<{ id: string; message: string }> = []
+    let rpcFlushTimer: ReturnType<typeof setTimeout> | undefined
+    const flushRPC = () => {
+      rpcFlushScheduled = false
+      const batch = pendingActivity.splice(0, 100)
+      for (const item of batch) void rpcRegistration.events.emit("activity", item).catch(() => {})
       void rpcRegistration.events.emit("updated", {}).catch(() => {})
+      if (pendingActivity.length > 0) scheduleRPCFlush()
+    }
+    const scheduleRPCFlush = () => {
+      if (rpcFlushScheduled) return
+      rpcFlushScheduled = true
+      rpcFlushTimer = setTimeout(flushRPC, 150)
+      rpcFlushTimer.unref?.()
+    }
+    const unsubscribeActivity = activity.onEvent((event) => {
+      if (pendingActivity.length < 500) pendingActivity.push({ id: event.id, message: event.message })
+      scheduleRPCFlush()
     })
 
     const source: EventSource = {
@@ -292,6 +416,8 @@ export default Plugin.define({
     return () => {
       collector.stop()
       unsubscribeActivity()
+      if (rpcFlushTimer) clearTimeout(rpcFlushTimer)
+      pendingActivity = []
       clearInterval(pruneTimer)
       for (const registration of disposers.reverse()) void registration.dispose().catch(() => {})
     }

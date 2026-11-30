@@ -20,9 +20,12 @@ export class TaskQueue {
     return this.items.some((item) => item.workerID === workerID)
   }
 
-  /** Items whose dependencies are satisfied by the supplied terminal set. */
-  ready(terminal: Set<string>): QueueItem[] {
-    return this.items.filter((item) => item.dependsOn.every((id) => terminal.has(id)))
+  /**
+   * Items whose dependencies are satisfied. Only successfully completed
+   * dependencies count: failed/cancelled tasks must never unblock a dependent.
+   */
+  ready(completed: Set<string>): QueueItem[] {
+    return this.items.filter((item) => item.dependsOn.every((id) => completed.has(id)))
   }
 
   /** Detect dependency cycles before accepting a task. */

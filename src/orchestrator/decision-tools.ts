@@ -13,6 +13,7 @@ const MODEL_SCHEMA = {
   properties: {
     providerID: { type: "string" },
     id: { type: "string" },
+    variant: { type: "string" },
   },
   required: ["providerID", "id"],
   additionalProperties: false,
@@ -57,7 +58,12 @@ export function createOrchestratorTools(controller: OrchestratorController): Too
     description,
     input,
     options: { namespace: "orchestrator", codemode: true },
-    execute: async (raw, context) => ({ content: await execute(raw, context.sessionID) }),
+    execute: async (raw, context) => {
+      if (!controller.isOrchestratorSession(context.sessionID)) {
+        throw new Error("orchestrator tools are only available in orchestrator sessions")
+      }
+      return { content: await execute(raw, context.sessionID) }
+    },
   })
 
   return [
@@ -77,6 +83,15 @@ export function createOrchestratorTools(controller: OrchestratorController): Too
       async (raw, sessionID) => {
         const input = cast(raw)
         return controller.delegate({ ...(input as DelegateInput), sessionID })
+      },
+    ),
+    tool(
+      "queue_agent",
+      "Enqueue a worker without emitting creation activity. It starts automatically when a running worker frees one of the 25 concurrency slots; the queue itself is unbounded.",
+      DELEGATE_SCHEMA,
+      async (raw, sessionID) => {
+        const input = cast(raw)
+        return controller.queueAgent({ ...(input as DelegateInput), sessionID })
       },
     ),
     tool(
@@ -152,6 +167,7 @@ export function createOrchestratorTools(controller: OrchestratorController): Too
 export const ORCHESTRATOR_TOOL_IDS = [
   "orchestrator_delegate",
   "orchestrator_spawn_worker",
+  "orchestrator_queue_agent",
   "orchestrator_list_workers",
   "orchestrator_get_worker_status",
   "orchestrator_send_message",
