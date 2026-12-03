@@ -8,11 +8,15 @@ export interface PermissionRule {
 }
 
 /** Patch-only deny rules cover both write and edit actions for a claimed path. */
-export function fileDenyRules(paths: string[]): PermissionRule[] {
-  return paths.flatMap((path) => [
-    { action: "write", resource: path, effect: "deny" },
-    { action: "edit", resource: path, effect: "deny" },
+export function fileDenyRules(paths: string[], disallowDestructive = false): PermissionRule[] {
+  const patchOnly = paths.flatMap((path) => [
+    { action: "write", resource: path, effect: "deny" as const },
+    { action: "edit", resource: path, effect: "deny" as const },
   ])
+  // BUG-008: when destructive tools are not allowed, also deny shell execution
+  // for workers. Ordinary write/edit on owned files is still permitted.
+  if (!disallowDestructive) return patchOnly
+  return [...patchOnly, { action: "bash", resource: "*", effect: "deny" as const }]
 }
 
 export interface CreateSessionInput {

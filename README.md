@@ -20,7 +20,7 @@ Verified against OpenCode v2.4.3 on macOS:
 src/
 ├── index.ts                     server plugin: registrations, hooks, RPC, event bridge
 ├── rpc.ts                       typed RPC contract shared with the TUI
-├── tui.tsx                      native TUI dashboard route + /phantom command
+├── tui.tsx                      native TUI dashboard panel + phantom.dashboard.toggle keymap
 ├── orchestrator/
 │   ├── controller.ts            task/session ownership and tool implementations
 │   ├── decision-tools.ts        orchestrator_* tool definitions
@@ -235,7 +235,7 @@ Messages are persisted in the same JSONL history under type `communication`, wit
 
 OpenCode v2 supports native TUI extensions, so the dashboard uses a **TUI route** rather than an unsupported GUI hack or external server.
 
-- Run `/phantom` (or find **Phantom Orchestrator: unified agent dashboard** in the command palette) to open it.
+- Run `/phantom.dashboard.toggle` (or find **Phantom Orchestrator: toggle dashboard panel** in the command palette) to open it.
 - It shows: totals and progress; a live worker table (ID, task, model, provider, status, progress, input/output/total tokens, cost, duration); a live activity feed with timestamps and worker IDs; per-worker detail (task, tools, usage, errors, result); usage by model; and an **Agent Communications** section with channels, conversations, recent messages, unanswered requests, disagreements, findings, file events, and a live communication graph.
 - Status indicators: Queued, Initializing, Running, Waiting for tool, Waiting for orchestrator, Completed, Failed, Cancelled.
 - Only observable actions, tool calls, status, and explicitly reported explanations are shown. **Private chain-of-thought is never displayed or claimed.**

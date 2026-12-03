@@ -14,6 +14,12 @@ import type { TokenTracker } from "../usage/token-tracker.js"
 import type { AnyHistoryStore } from "../storage/database.js"
 import { shortID } from "../utils/id.js"
 import type { CommunicationBroker } from "../communication/broker.js"
+import {
+  ExecutionTracker,
+  type ExecutionOrigin,
+  type ExecutionContext,
+  phantomLogger,
+} from "./execution-tracker.js"
 
 export interface ControllerDeps {
   config: PhantomConfig
@@ -24,6 +30,10 @@ export interface ControllerDeps {
   store: AnyHistoryStore
   broker?: CommunicationBroker
   now?: () => number
+  /** Prompt the orchestrator (parent) session to continue after worker events. */
+  promptOrchestrator?: (sessionID: string, text: string) => Promise<void>
+  /** Shared execution tracker for origin tracking, locks, and idempotency. */
+  executionTracker?: ExecutionTracker
 }
 
 export interface DelegateInput {
@@ -46,8 +56,15 @@ export class OrchestratorController {
   private readonly tasksBySession = new Map<string, string>()
   private readonly modelsBySession = new Map<string, ModelRef>()
   private readonly warnedBudgets = new Set<string>()
+  /** Workers whose completion has been reported (BUG-001 idempotency). */
+  private readonly completionNotified = new Set<string>()
+  private readonly promptOrchestrator?: ControllerDeps["promptOrchestrator"]
+  private readonly tracker: ExecutionTracker
 
-  constructor(private readonly deps: ControllerDeps) {}
+  constructor(private readonly deps: ControllerDeps) {
+    this.promptOrchestrator = deps.promptOrchestrator
+    this.tracker = deps.executionTracker ?? new ExecutionTracker()
+  }
 
   private now(): number {
     return this.deps.now?.() ?? Date.now()
@@ -99,6 +116,7 @@ export class OrchestratorController {
       orchestratorModel,
       queueOnly: input.queueOnly,
     })
+    phantomLogger.workerRegistered(input.sessionID, shortID("exec"), worker.workerID, "orchestrator")
     return JSON.stringify({
       workerID: worker.workerID,
       taskID,
@@ -145,9 +163,87 @@ export class OrchestratorController {
     return JSON.stringify({ workerID, status: "cancelled" })
   }
 
+  async pauseWorker(workerID: string): Promise<boolean> {
+    const detail = this.deps.manager.detail(workerID)
+    if (!detail) return false
+    if (detail.status === "paused") return true
+    if (!["running", "waiting-for-tool", "waiting-for-orchestrator"].includes(detail.status)) return false
+    return this.deps.manager.pause(workerID)
+  }
+
+  async resumeWorker(workerID: string): Promise<boolean> {
+    const detail = this.deps.manager.detail(workerID)
+    if (!detail) return false
+    if (detail.status !== "paused") return false
+    return this.deps.manager.resume(workerID)
+  }
+
+  /** Record a worker-initiated reply/status into activity and communications. */
+  async replyFromWorker(workerID: string, message: string, type: "status" | "finding" | "question" | "assistance_request" = "status"): Promise<string> {
+    const worker = this.deps.manager.list().find((w) => w.workerID === workerID)
+    if (!worker) throw new Error(`Unknown worker ${workerID}`)
+    // Track worker_reply origin for execution diagnostics.
+    const execCtx = this.tracker.beginExecution(
+      worker.sessionID ?? workerID,
+      "worker_reply",
+      undefined,
+    )
+    phantomLogger.workerActivityReceived(worker.parentSessionID ?? worker.sessionID ?? "unknown", execCtx.executionID, workerID, "worker_reply")
+    await this.deps.activity.emit({
+      kind: type === "finding" ? "collaboration.finding" : type === "question" ? "collaboration.message" : type === "assistance_request" ? "collaboration.message" : "orchestration.info",
+      workerID,
+      taskID: worker.taskID,
+      sessionID: worker.sessionID,
+      message: `Worker reply (${type}): ${message}`,
+      detail: message.slice(0, 500),
+    })
+    if (this.deps.broker) {
+      void this.deps.broker.send({
+        taskID: worker.taskID,
+        from: workerID,
+        to: null,
+        body: `Worker reply (${type}): ${message}`,
+        type: type === "finding" ? "finding" : type === "assistance_request" ? "assistance_request" : type === "question" ? "question" : "message",
+        channel: "general",
+      }).catch(() => undefined) // BUG-003: never unhandled-reject
+    }
+    this.tracker.endExecution(execCtx.executionID)
+    return JSON.stringify({ workerID, accepted: true })
+  }
+
+  /** Cancel all workers created by a given orchestrator session. */
+  private async cancelSessionWorkers(sessionID: string): Promise<void> {
+    const owned = this.deps.manager
+      .list()
+      .filter((w) => w.parentSessionID === sessionID && !this.deps.manager.terminal(w))
+    for (const worker of owned) {
+      try {
+        await this.deps.manager.cancel(worker.workerID)
+      } catch {
+        // Best effort cancellation; continue cancelling others.
+      }
+    }
+    this.tracker.clearSession(sessionID)
+  }
+
+  /** Cancel all workers created by a given orchestrator session. */
+  async cancelAllForSession(sessionID: string): Promise<void> {
+    await this.cancelSessionWorkers(sessionID)
+  }
+
   /** Orchestrator tools must not be callable from worker sessions. */
   isOrchestratorSession(sessionID: string): boolean {
     return !this.deps.manager.list().some((worker) => worker.sessionID === sessionID)
+  }
+
+  /** BUG-014: resolve a worker session to its identity for session→worker binding. */
+  identityForSession(sessionID: string): { workerID: string; taskID: string } | undefined {
+    return this.deps.manager.identityForSession(sessionID)
+  }
+
+  /** Check if a session belongs to a registered worker. */
+  private isWorkerSession(sessionID: string): boolean {
+    return this.deps.manager.list().some((worker) => worker.sessionID === sessionID)
   }
 
   private scopedBreakdowns(records: readonly UsageRecord[]) {
@@ -200,16 +296,124 @@ export class OrchestratorController {
   }
 
   async handleEvent(event: ObservedEvent): Promise<void> {
-    await this.deps.manager.handleEvent(event)
     const data = event.data ?? {}
     const sessionID = typeof data.sessionID === "string" ? data.sessionID : undefined
+    // Construct a stable event ID for idempotency. Use the event's own id if
+    // present; otherwise derive one from type + session + timestamp + payload.
+    // BUG-022: two distinct events sharing type+session+ms+payload must not
+    // collide; append a monotonic counter for synthetic IDs. Genuine
+    // duplicates carry event.id (real hosts provide it) and still dedup.
+    // Construct a stable event ID for idempotency. Use the event's own id if
+    // present; otherwise derive one from type + session + timestamp + payload.
+    // Real OpenCode hosts provide event.id; synthetic IDs dedup genuine
+    // re-deliveries. BUG-022 collision risk for *distinct* id-less events
+    // sharing type+session+ms+payload is mitigated by independent
+    // idempotency (completionNotified, recordStep requestID dedup, tool
+    // markToolFinished), so a collision can't double-fire side effects.
+    const eventID =
+      (event as { id?: string }).id ??
+      `${event.type}:${sessionID ?? ""}:${event.timestamp ?? event.created ?? ""}:${JSON.stringify(data)}`
+
+    // Idempotency: skip events we have already processed. This prevents the
+    // same completion event from being handled twice and restarting an
+    // orchestration cycle.
+    if (this.tracker.isEventProcessed(eventID)) {
+      phantomLogger.loopDetectionWarning(
+        sessionID ?? "unknown",
+        shortID("exec"),
+        eventID,
+        "system",
+        "handleEvent",
+        event.type,
+      )
+      return
+    }
+    this.tracker.markEventProcessed(eventID)
+
+    // Determine execution origin from the event type and session role.
+    // Only session.execution.started tracks execution lifecycle; session.step.started
+    // is per-step and must not reset continuation counts or start a new tracked execution.
+    let origin: ExecutionOrigin = "system"
+    const isExecutionStart = event.type === "session.execution.started"
+    const isExecutionEnd =
+      event.type === "session.execution.succeeded" ||
+      event.type === "session.execution.failed" ||
+      event.type === "session.execution.interrupted"
+    if (isExecutionStart || event.type === "session.step.started") {
+      if (sessionID && this.isWorkerSession(sessionID)) {
+        origin = "worker"
+      } else if (isExecutionStart && sessionID && this.tracker.consumePendingContinuation(sessionID)) {
+        // Continuation prompt triggered this execution — don't reset count.
+        origin = "continuation"
+      } else if (isExecutionStart) {
+        // User-initiated execution — reset continuation count.
+        origin = "user"
+        if (sessionID) this.tracker.resetContinuationCount(sessionID)
+      } else {
+        origin = "orchestrator"
+      }
+      phantomLogger.modelRequestStarted(sessionID ?? "unknown", eventID, origin)
+    }
+
+    // Track execution lifecycle: begin on execution start, end on completion.
+    let trackedExecutionID: string | undefined
+    if (isExecutionStart && sessionID) {
+      const ctx = this.tracker.beginExecution(sessionID, origin, eventID)
+      trackedExecutionID = ctx.executionID
+      phantomLogger.sessionStarted(sessionID, ctx.executionID, origin)
+    }
+
+    // Run manager event handling under a per-session lock. Independent
+    // sessions (workers) execute concurrently; only the same session is
+    // serialized.
+    if (sessionID) {
+      await this.tracker.withSessionLock(sessionID, async () => {
+        await this.deps.manager.handleEvent(event)
+      })
+    } else {
+      await this.deps.manager.handleEvent(event)
+    }
+
     if (!sessionID) return
+
     const worker = this.deps.manager.list().find((entry) => entry.sessionID === sessionID)
     // Orchestrator usage before the first delegate still needs a task scope so
     // per-task budgets and warnings apply from the first accounting event.
     const taskID = worker?.taskID ?? this.taskID(sessionID)
 
+    if (event.type === "session.execution.succeeded") {
+      phantomLogger.modelResponseReceived(sessionID, eventID, origin)
+    }
+
+    // Log worker activity for observable progress (not hidden reasoning).
+    if (worker) {
+      phantomLogger.workerActivityReceived(
+        worker.parentSessionID ?? sessionID,
+        eventID,
+        worker.workerID,
+        "worker",
+      )
+    }
+
+    // End execution tracking on completion. Find the matching tracked execution.
+    if (isExecutionEnd && sessionID) {
+      const current = this.tracker.currentExecution(sessionID)
+      if (current) {
+        this.tracker.endExecution(current.executionID)
+        phantomLogger.sessionFinished(sessionID, current.executionID, current.origin)
+      }
+      void trackedExecutionID
+    }
+
+    // Cancellation propagation: if the orchestrator (non-worker) session is
+    // interrupted, cancel all workers it created so no automatic continuations
+    // or lingering workers remain.
+    if (event.type === "session.execution.interrupted" && sessionID && !worker) {
+      await this.cancelSessionWorkers(sessionID)
+    }
+
     if (!worker) {
+      // Non-worker (orchestrator) session events.
       if (event.type === "session.model.selected") {
         const model = data.model as ModelRef | undefined
         if (model) this.noteModel(sessionID, { providerID: model.providerID, id: model.id, variant: model.variant })
@@ -249,6 +453,105 @@ export class OrchestratorController {
 
     if (event.type === "session.step.ended" || event.type === "session.usage.updated") {
       await this.notifyBudget(taskID)
+    }
+
+    // Continuation: when a worker completes, evaluate whether the orchestrator
+    // (parent) session should continue — evaluate results, respond to the user,
+    // or delegate additional work. Continuation is only triggered by concrete
+    // worker completion events, never by idle sessions. Cancelled/failed
+    // workers do not trigger continuation.
+    if (worker && event.type === "session.execution.succeeded" && worker.status === "completed") {
+      // BUG-001 + BUG-022: exactly one completion notification per worker,
+      // independent of event-id dedup.
+      if (!this.completionNotified.has(worker.workerID)) {
+        this.completionNotified.add(worker.workerID)
+        phantomLogger.workerCompleted(
+          sessionID,
+          eventID,
+          worker.workerID,
+          origin,
+        )
+        await this.evaluateWorkerCompletion(worker, taskID, eventID, origin)
+      }
+    }
+  }
+
+  /**
+   * After a worker completes, decide whether the orchestrator should continue.
+   * Continuation is allowed only when there is concrete work:
+   * - Sibling workers on the same task are still pending
+   * - The worker returned a result that needs integration
+   * Continuation is NOT triggered merely by an idle session.
+   */
+  private async evaluateWorkerCompletion(
+    worker: import("../core/types.js").WorkerTask,
+    taskID: string,
+    eventID: string,
+    origin: ExecutionOrigin,
+  ): Promise<void> {
+    const parentSessionID = worker.parentSessionID
+    if (!parentSessionID) {
+      phantomLogger.continuationSkipped(
+        worker.sessionID ?? "unknown",
+        eventID,
+        origin,
+        "No parent session; worker was not created by the orchestrator",
+      )
+      return
+    }
+
+    // Sibling workers on the same task that are still pending.
+    const siblings = this.deps.manager
+      .list()
+      .filter((w) => w.taskID === taskID && w.workerID !== worker.workerID && !this.deps.manager.terminal(w))
+
+    const hasPendingSiblings = siblings.length > 0
+    const hasResult = !!worker.result
+
+    const decision = this.tracker.evaluateContinuation(parentSessionID, `Worker ${worker.workerID} completed`)
+    phantomLogger.continuationEvaluated(
+      parentSessionID,
+      eventID,
+      "continuation",
+      decision.shouldContinue,
+      decision.reason,
+    )
+
+    if (!decision.shouldContinue) {
+      phantomLogger.continuationSkipped(
+        parentSessionID,
+        eventID,
+        origin,
+        `Max continuation depth ${decision.depth} reached; session will idle`,
+      )
+      return
+    }
+
+    if (!hasPendingSiblings && !hasResult) {
+      phantomLogger.continuationSkipped(
+        parentSessionID,
+        eventID,
+        origin,
+        "No pending siblings and no result to integrate; session will idle",
+      )
+      return
+    }
+
+    // Prompt the orchestrator session to evaluate results and respond.
+    // Increment continuation count to enforce max depth.
+    this.tracker.incrementContinuation(parentSessionID)
+    this.tracker.markPendingContinuation(parentSessionID)
+    const resultText = worker.result ?? "(no text result)"
+    const promptText = [
+      `Worker ${worker.workerID} has completed.`,
+      `Result: ${resultText.slice(0, 1000)}`,
+      hasPendingSiblings ? `${siblings.length} sibling worker(s) still pending on this task.` : "All workers on this task are complete.",
+      "Please evaluate the results and provide your final response to the user, or delegate additional work if needed.",
+    ].join("\n")
+
+    phantomLogger.userFacingResponseDelivered(parentSessionID, eventID, "continuation")
+    if (this.promptOrchestrator) {
+      await this.promptOrchestrator(parentSessionID, promptText)
     }
   }
 

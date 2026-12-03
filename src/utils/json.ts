@@ -4,7 +4,11 @@
  */
 export function jsonSafe<T>(value: T): T {
   if (value === null || value === undefined) return null as T
-  if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") return value
+  if (typeof value === "number") {
+    // BUG-012: NaN / Infinity / -Infinity are not valid strict JSON.
+    return (Number.isFinite(value) ? value : 0) as T
+  }
+  if (typeof value === "string" || typeof value === "boolean") return value
   if (value instanceof Date) return value.toISOString() as T
   if (Array.isArray(value)) return value.map((item) => jsonSafe(item)) as T
   if (typeof value === "object") {

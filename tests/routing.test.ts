@@ -430,6 +430,95 @@ describe("model routing", () => {
     ).toBe(false)
   })
 
+  it("requires approval for unknown-cost Phantom Router models unless paid models are allowed", async () => {
+    const fetchMock = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ data: [{ id: "router-model" }] }),
+    })) as unknown as typeof fetch
+    const endpoint = { enabled: true, baseURL: "http://127.0.0.1:9999/v1" }
+    const probe = (models: Record<string, unknown> = {}, orchestration: Record<string, unknown> = {}) =>
+      new PhantomRouterAdapter(
+        configWith({ models: { allowPhantomRouter: true, phantomRouter: endpoint, ...models }, orchestration }),
+        {},
+        fetchMock,
+      ).probe()
+    expect((await probe()).candidates[0]?.requiresApproval).toBe(true)
+    expect((await probe({}, { requireUserApprovalForPaidModels: false })).candidates[0]?.requiresApproval).toBe(false)
+    expect(
+      (await probe({ providers: { [PHANTOM_ROUTER_PROVIDER_ID]: { subscription: true } } })).candidates[0]?.requiresApproval,
+    ).toBe(false)
+  })
+
+  it("treats ECONNREFUSED from the Phantom Router endpoint as unreachable, not a crash", async () => {
+    const refused = Object.assign(new Error("connect ECONNREFUSED 127.0.0.1:9999/v1/models"), { code: "ECONNREFUSED" })
+    const fetchMock = vi.fn(async () => {
+      throw refused
+    }) as unknown as typeof fetch
+    const adapter = new PhantomRouterAdapter(
+      configWith({
+        models: {
+          allowPhantomRouter: true,
+          phantomRouter: { enabled: true, baseURL: "http://127.0.0.1:9999/v1", timeoutMs: 5000 },
+        },
+      }),
+      {},
+      fetchMock,
+    )
+    const probe = await adapter.probe()
+    expect(probe.ok).toBe(false)
+    expect(probe.errorKind).toBe("unreachable")
+    expect(probe.reason).toContain("not reachable")
+    expect(probe.reason).toContain("connection refused")
+    expect(probe.candidates).toEqual([])
+    expect(probe.endpoint).toBe("http://127.0.0.1:9999/v1")
+  })
+
+  it("treats a DNS failure from the Phantom Router endpoint as unreachable", async () => {
+    const notFound = Object.assign(new Error("getaddrinfo ENOTFOUND phantom.local"), { code: "ENOTFOUND" })
+    const fetchMock = vi.fn(async () => {
+      throw notFound
+    }) as unknown as typeof fetch
+    const adapter = new PhantomRouterAdapter(
+      configWith({
+        models: {
+          allowPhantomRouter: true,
+          phantomRouter: { enabled: true, baseURL: "http://phantom.local/v1" },
+        },
+      }),
+      {},
+      fetchMock,
+    )
+    const probe = await adapter.probe()
+    expect(probe.ok).toBe(false)
+    expect(probe.errorKind).toBe("unreachable")
+    expect(probe.reason).toContain("not reachable")
+    expect(probe.candidates).toEqual([])
+  })
+
+  it("treats a request timeout from the Phantom Router endpoint as unreachable", async () => {
+    const timedOut = Object.assign(new Error("fetch failed"), { code: "ETIMEDOUT" })
+    const fetchMock = vi.fn(async () => {
+      throw timedOut
+    }) as unknown as typeof fetch
+    const adapter = new PhantomRouterAdapter(
+      configWith({
+        models: {
+          allowPhantomRouter: true,
+          phantomRouter: { enabled: true, baseURL: "http://127.0.0.1:9999/v1", timeoutMs: 1000 },
+        },
+      }),
+      {},
+      fetchMock,
+    )
+    const probe = await adapter.probe()
+    expect(probe.ok).toBe(false)
+    expect(probe.errorKind).toBe("unreachable")
+    expect(probe.reason).toContain("not reachable")
+    expect(probe.reason).toContain("timeoutMs")
+    expect(probe.candidates).toEqual([])
+  })
+
   it("subscription policy does not clear a pre-existing approval requirement", () => {
     const detector = new FreeTierDetector(configWith({ models: { providers: { sub: { subscription: true } } } }))
     const candidate: ModelCandidate = {

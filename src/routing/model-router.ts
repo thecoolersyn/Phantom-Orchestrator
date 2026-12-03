@@ -96,6 +96,9 @@ export class ModelRouter {
       candidates.push(...this.deps.customModels.candidates())
       if (this.deps.config.models.allowPhantomRouter) {
         const probe = await this.deps.phantomRouter.probe(signal)
+        if (probe.errorKind === "unreachable") {
+          console.warn(`[phantom-orchestrator] phantom router discovery failed: ${probe.reason}`)
+        }
         candidates.push(...probe.candidates)
       }
       const seen = new Set<string>()

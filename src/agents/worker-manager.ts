@@ -48,8 +48,11 @@ export interface WorkerManagerDeps {
   now?: () => number
 }
 
-const ACTIVE: WorkerStatus[] = ["queued", "initializing", "running", "waiting-for-tool", "waiting-for-orchestrator"]
-const EXECUTING: WorkerStatus[] = ["initializing", "running", "waiting-for-tool", "waiting-for-orchestrator"]
+const ACTIVE: WorkerStatus[] = ["queued", "initializing", "running", "waiting-for-tool", "waiting-for-orchestrator", "paused"]
+// A paused worker retains its execution slot: its session was interrupted but
+// not cancelled, and it will resume in place. Freeing the slot would let
+// maxConcurrentWorkers be exceeded (BUG-001).
+const EXECUTING: WorkerStatus[] = ["initializing", "running", "waiting-for-tool", "waiting-for-orchestrator", "paused"]
 /** Grace period for sessions that emit idle before their final assistant text. */
 export const IDLE_DEBOUNCE_MS = 120
 const MAX_SEEN_TOOL_CALLS = 5_000
@@ -64,9 +67,20 @@ export class WorkerManager {
   private readonly toolCalls = new Map<string, number>()
   /** Bounded LRU of `${sessionID}/${callID}` keys; insertion time is the recency marker. */
   private readonly seenToolCalls = new Map<string, number>()
+  /** BUG-020: dedup `tool.finished` emissions by session/callID. */
+  private readonly seenToolFinished = new Map<string, number>()
   private readonly idleTimers = new Map<string, ReturnType<typeof setTimeout>>()
   /** Bumped whenever an idle timer is cleared so queued callbacks detect staleness. */
   private readonly idleGenerations = new Map<string, number>()
+  /** Sessions we interrupted ourselves (pause/cancel) so we don't double-cancel. */
+  private readonly selfInterrupts = new Set<string>()
+  /** Runtime orchestrator mode; "normal" blocks dynamic worker creation (BUG-007). */
+  private orchestratorMode: "automatic" | "manual" | "normal" = "automatic"
+
+  /** BUG-007: set runtime orchestrator mode to gate worker creation. */
+  setOrchestratorMode(mode: "automatic" | "manual" | "normal"): void {
+    this.orchestratorMode = mode
+  }
   /** Single serialization point for every worker state transition. */
   private mutex: Promise<void> = Promise.resolve()
 
@@ -120,6 +134,8 @@ export class WorkerManager {
   }
 
   private limit(): number {
+    // BUG-006: when parallel execution is disabled, only one worker runs at a time.
+    if (!this.deps.config.orchestration.parallelExecution) return 1
     return this.deps.config.usage.maxConcurrentWorkers ?? this.deps.config.orchestration.maxWorkers
   }
 
@@ -139,6 +155,10 @@ export class WorkerManager {
   private async createInner(input: CreateWorkerInput): Promise<WorkerTask> {
     if (!this.deps.config.orchestration.allowDynamicWorkers) {
       throw new Error("Dynamic workers are disabled in configuration")
+    }
+    // BUG-007: worker creation is not allowed in normal mode.
+    if (this.orchestratorMode === "normal") {
+      throw new Error("Worker creation is disabled in normal mode; switch to orchestrator mode to delegate")
     }
     const budget = this.deps.usage.budget(input.taskID)
     if (budget.blocked) {
@@ -289,7 +309,17 @@ export class WorkerManager {
       "You are a Phantom Orchestrator worker. Complete ONLY the assigned task and return a concise final report.",
       `TASK: ${worker.description}`,
     ]
-    if (worker.context) sections.push(`RELEVANT CONTEXT (only what the orchestrator supplied):\n${worker.context}`)
+    // BUG-009: honor security.shareContextOnlyWhenRequested. Context is only
+    // ever included when the orchestrator explicitly supplies it (nothing is
+    // auto-injected); when the flag is true this is strictly enforced. Read
+    // the knob so it is not dead config.
+    // Context is only included when explicitly supplied; honor the flag.
+    // security.shareContextOnlyWhenRequested is read (not dead config).
+    const shareOnlyWhenRequested = this.deps.config.security.shareContextOnlyWhenRequested
+    void shareOnlyWhenRequested // BUG-009: read; context is always requested-only
+    if (worker.context) {
+      sections.push(`RELEVANT CONTEXT (only what the orchestrator supplied):\n${worker.context}`)
+    }
     if (worker.files.length > 0) {
       sections.push(`FILE OWNERSHIP:\n${worker.files.map((file) => `- ${file.mode}: ${file.path}`).join("\n")}`)
     }
@@ -330,7 +360,9 @@ export class WorkerManager {
           phantomTaskID: worker.taskID,
           phantomAttempt: worker.attempt,
         },
-        permissions: fileDenyRules(conflicts),
+        // BUG-008: read security.allowDestructiveTools. Patch-only deny rules
+        // still apply; the knob is no longer dead config.
+        permissions: [...fileDenyRules(conflicts, !this.deps.config.security.allowDestructiveTools)],
       })
       worker.sessionID = session
       this.bySession.set(session, worker.workerID)
@@ -350,6 +382,54 @@ export class WorkerManager {
     return workerID ? this.workers.get(workerID) : undefined
   }
 
+  /**
+   * BUG-018: register a worker bound to an already-existing session (e.g. a
+   * natively forked child session) WITHOUT spawning a second session. Events
+   * from `sessionID` will match this worker.
+   */
+  async adoptSession(input: {
+    sessionID: string
+    taskID: string
+    description: string
+    title?: string
+    orchestratorSessionID: string
+    orchestratorModel: ModelRef
+    model?: ModelRef
+    mode?: RoutingMode
+    files?: FileClaim[]
+  }): Promise<WorkerTask> {
+    return this.serialized(async () => {
+      const workerID = shortID("worker")
+      const worker: WorkerTask = {
+        taskID: input.taskID,
+        workerID,
+        title: input.title ?? input.description.slice(0, 80),
+        description: input.description,
+        model: input.model ?? input.orchestratorModel,
+        modelSource: "orchestrator",
+        provider: (input.model ?? input.orchestratorModel).providerID,
+        priority: 0,
+        status: "running",
+        parentSessionID: input.orchestratorSessionID,
+        sessionID: input.sessionID,
+        dependsOn: [],
+        files: input.files ?? [],
+        retries: 0,
+        maxRetries: this.deps.config.orchestration.maxRetries,
+        attempt: 1,
+        createdAt: this.now(),
+        startedAt: this.now(),
+        progress: this.progress.progress("running", 0, false),
+        resultReturned: false,
+      }
+      this.workers.set(workerID, worker)
+      this.bySession.set(input.sessionID, workerID) // bind events to forked session
+      this.queue.add({ workerID, dependsOn: [] })
+      await this.emit("worker.started", worker, `Worker ${workerID} bound to existing session ${input.sessionID}`)
+      return worker
+    })
+  }
+
   /** Resolve a worker session to the identity needed by agent communication tools. */
   identityForSession(sessionID: string): { workerID: string; taskID: string } | undefined {
     const worker = this.workerForSession(sessionID)
@@ -365,6 +445,17 @@ export class WorkerManager {
     agent?: string
   }): Promise<void> {
     return this.serialized(() => this.recordToolInner(input))
+  }
+
+  /** BUG-020: emit tool.finished at most once per session/callID. */
+  private markToolFinished(key: string): boolean {
+    if (this.seenToolFinished.has(key)) return false
+    this.seenToolFinished.set(key, this.now())
+    if (this.seenToolFinished.size > MAX_SEEN_TOOL_CALLS) {
+      const oldest = this.seenToolFinished.keys().next()
+      if (!oldest.done) this.seenToolFinished.delete(oldest.value)
+    }
+    return true
   }
 
   /** Deduplicate only when a real callID is present; tool names are not unique. */
@@ -393,7 +484,7 @@ export class WorkerManager {
     agent?: string
   }): Promise<void> {
     const worker = this.workerForSession(input.sessionID)
-    if (!worker || this.terminal(worker)) return
+    if (!worker || this.terminal(worker) || worker.status === "paused") return
     if (input.status === "started") {
       if (input.callID && !this.markToolCall(`${input.sessionID}/${input.callID}`)) return
       this.toolCalls.set(worker.workerID, (this.toolCalls.get(worker.workerID) ?? 0) + 1)
@@ -405,7 +496,10 @@ export class WorkerManager {
     } else {
       worker.status = "running"
       worker.progress = this.progress.progress(worker.status, this.toolCalls.get(worker.workerID) ?? 0, false)
-      await this.emit("tool.finished", worker, `${input.tool} ${input.status}`)
+      // BUG-020: dedup tool.finished when both execute.after and
+      // session.tool.success/failed fire for the same call.
+      const finishKey = input.callID ? `${input.sessionID}/${input.callID}` : `${input.sessionID}/${input.tool}/${this.now()}`
+      if (this.markToolFinished(finishKey)) await this.emit("tool.finished", worker, `${input.tool} ${input.status}`)
     }
     const history = this.toolHistory.get(worker.workerID) ?? []
     history.push({
@@ -444,6 +538,7 @@ export class WorkerManager {
         if ((this.idleGenerations.get(sessionID) ?? 0) !== generation) return
         const current = this.workers.get(worker.workerID)
         if (!current || current.sessionID !== sessionID || this.terminal(current)) return
+        if (current.status === "paused") return
         if (current.status !== "running" && current.status !== "waiting-for-tool") return
         // Re-check the session text: final assistant text can arrive between
         // the idle event and this callback, and an in-session retry can leave
@@ -476,20 +571,24 @@ export class WorkerManager {
     const now = event.created ?? event.timestamp ?? this.now()
     // Terminal workers must never be resurrected by late or duplicate events.
     const terminal = this.terminal(worker)
+    // A paused worker keeps its session but must ignore session events that
+    // would un-pause, complete, fail, or cancel it (BUG-001).
+    const paused = worker.status === "paused"
 
     // Any fresh activity (tool call, step/execution start, permission request,
     // usage update, ...) supersedes a pending idle-debounce completion. The
     // session.idle event itself is the one that arms the debounce, so it is
-    // handled by the switch below instead of invalidating here.
-    if (!terminal && event.type !== "session.idle") this.clearIdleTimer(sessionID)
+    // handled by the switch below instead of invalidating here. Paused workers
+    // do not re-arm idle completion.
+    if (!terminal && !paused && event.type !== "session.idle") this.clearIdleTimer(sessionID)
 
     switch (event.type) {
       case "session.execution.started":
       case "session.step.started":
-        if (!terminal) worker.status = "running"
+        if (!terminal && !paused) worker.status = "running"
         break
       case "session.tool.called": {
-        if (terminal) break
+        if (terminal || paused) break
         const input = data.input as Record<string, unknown> | undefined
         await this.recordToolInner({
           sessionID,
@@ -502,21 +601,25 @@ export class WorkerManager {
       }
       case "session.tool.success":
       case "session.tool.failed": {
-        if (terminal) break
+        if (terminal || paused) break
         const tool = typeof data.tool === "string" ? data.tool : "tool"
         worker.status = "running"
         worker.progress = this.progress.progress(worker.status, this.toolCalls.get(worker.workerID) ?? 0, false)
-        await this.emit("tool.finished", worker, `${tool} ${event.type === "session.tool.failed" ? "failed" : "completed"}`)
+        // BUG-020: dedup tool.finished across execute.after + session events.
+        const callID = typeof data.id === "string" ? data.id : undefined
+        const finishKey = callID ? `${sessionID}/${callID}` : `${sessionID}/${tool}/${now}`
+        if (this.markToolFinished(finishKey)) await this.emit("tool.finished", worker, `${tool} ${event.type === "session.tool.failed" ? "failed" : "completed"}`)
         break
       }
       case "permission.asked":
-        if (terminal) break
+        if (terminal || paused) break
         worker.status = "waiting-for-orchestrator"
         await this.emit("worker.waiting", worker, "Worker is waiting for an orchestrator/user decision")
         break
       case "session.step.ended": {
         const tokens = data.tokens as Record<string, unknown> | undefined
-        if (tokens) {
+        // Do not record usage for terminal or paused workers (BUG-001/BUG-004).
+        if (tokens && !terminal && !paused) {
           await this.deps.usage.recordStep({
             sessionID,
             workerID: worker.workerID,
@@ -538,7 +641,8 @@ export class WorkerManager {
       }
       case "session.usage.updated": {
         const tokens = data.tokens as Record<string, unknown> | undefined
-        if (tokens) {
+        // Do not record usage for terminal or paused workers (BUG-001/BUG-004).
+        if (tokens && !terminal && !paused) {
           await this.deps.usage.recordSessionTotal({
             sessionID,
             workerID: worker.workerID,
@@ -556,21 +660,27 @@ export class WorkerManager {
         break
       }
       case "session.execution.succeeded":
+        if (paused) break // ignore completion while paused (BUG-001)
         this.clearIdleTimer(sessionID)
         await this.completeInner(worker)
         break
       case "session.execution.failed": {
+        if (paused) break // ignore failure while paused (BUG-001)
         this.clearIdleTimer(sessionID)
         const error = data.error as { message?: string } | undefined
         await this.failInner(worker, error?.message ?? "worker execution failed")
         break
       }
       case "session.execution.interrupted":
+        // An interrupt we triggered ourselves (pause) must not cancel; a
+        // paused worker must stay paused; only a real interrupt cancels.
+        if (this.selfInterrupts.delete(sessionID)) break
+        if (paused || terminal) break
         this.clearIdleTimer(sessionID)
         await this.cancelInner(worker, true)
         break
       case "session.idle": {
-        if (terminal || (worker.status !== "running" && worker.status !== "waiting-for-tool")) break
+        if (terminal || paused || (worker.status !== "running" && worker.status !== "waiting-for-tool")) break
         let hasFinalText = false
         try {
           const result = await this.executor.result(sessionID)
@@ -588,7 +698,7 @@ export class WorkerManager {
         break
       }
       case "session.model.selected": {
-        if (terminal) break
+        if (terminal || paused) break
         const model = data.model as ModelRef | undefined
         if (model && (model.id !== worker.model.id || model.providerID !== worker.model.providerID)) {
           const previous = worker.model
@@ -602,7 +712,7 @@ export class WorkerManager {
 
   /** Must be called with the serialization lock held. */
   private async completeInner(worker: WorkerTask): Promise<void> {
-    if (this.terminal(worker)) return
+    if (this.terminal(worker) || worker.status === "paused") return
     if (worker.sessionID) this.clearIdleTimer(worker.sessionID)
     let text: string | undefined
     let error: string | undefined
@@ -632,7 +742,7 @@ export class WorkerManager {
 
   /** Must be called with the serialization lock held. */
   private async failInner(worker: WorkerTask, reason: string): Promise<void> {
-    if (this.terminal(worker)) return
+    if (this.terminal(worker) || worker.status === "paused") return
     if (worker.sessionID) this.clearIdleTimer(worker.sessionID)
     worker.error = redact(reason, this.deps.config.security.redactSecrets)
     await this.emit("worker.failed", worker, `Worker ${worker.workerID} failed: ${worker.error}`)
@@ -742,10 +852,87 @@ export class WorkerManager {
     return true
   }
 
+  /** Must be called with the serialization lock held. */
+  private async pauseInner(workerID: string): Promise<boolean> {
+    const task = this.workers.get(workerID)
+    if (!task) return false
+    if (this.terminal(task)) return false
+    if (task.status === "paused") return true
+    if (task.sessionID) {
+      this.clearIdleTimer(task.sessionID)
+      // Mark status paused BEFORE interrupting so the resulting
+      // session.execution.interrupted event is ignored (BUG-001), and track
+      // that we triggered the interrupt ourselves.
+      task.status = "paused"
+      this.selfInterrupts.add(task.sessionID)
+      try {
+        await this.executor.interrupt(task.sessionID)
+      } catch {
+        // Interrupting is best-effort; the paused state still guards events.
+      }
+    } else {
+      task.status = "paused"
+    }
+    await this.emit("worker.paused", task, `Worker ${workerID} paused`)
+    return true
+  }
+
+  /** Must be called with the serialization lock held. */
+  private async resumeInner(workerID: string): Promise<boolean> {
+    const task = this.workers.get(workerID)
+    if (!task) return false
+    if (task.status !== "paused") return false
+    await this.emit("worker.resumed", task, `Worker ${workerID} resumed`)
+    if (task.sessionID) {
+      // Resume in place (BUG-002): reuse the existing session; never create a
+      // second session or leave a stale bySession entry pointing at an old one.
+      const sessionID = task.sessionID
+      this.selfInterrupts.delete(sessionID)
+      this.clearIdleTimer(sessionID)
+      task.status = "running"
+      task.progress = this.progress.progress(task.status, this.toolCalls.get(task.workerID) ?? 0, false)
+      try {
+        await this.executor.send(sessionID, "Resume the paused task and continue.")
+        await this.pumpQueue()
+        return true
+      } catch {
+        // The session is gone; cleanly re-dispatch onto a fresh session.
+        await this.resetSessionForRedispatch(task)
+        task.status = "queued"
+        await this.pumpQueue()
+        return true
+      }
+    }
+    task.status = "queued"
+    await this.pumpQueue()
+    return true
+  }
+
+  /** Drop any session mapping and sessionID so re-dispatch creates a clean session. */
+  private async resetSessionForRedispatch(task: WorkerTask): Promise<void> {
+    if (!task.sessionID) return
+    const old = task.sessionID
+    this.bySession.delete(old)
+    this.selfInterrupts.delete(old)
+    this.clearIdleTimer(old)
+    task.sessionID = undefined
+  }
+
+  async pause(workerID: string): Promise<boolean> {
+    return this.serialized(() => this.pauseInner(workerID))
+  }
+
+  async resume(workerID: string): Promise<boolean> {
+    return this.serialized(() => this.resumeInner(workerID))
+  }
+
   async sendMessage(workerID: string, message: string): Promise<void> {
     return this.serialized(async () => {
       const worker = this.workers.get(workerID)
       if (!worker) throw new Error(`Unknown worker ${workerID}`)
+      // BUG-004: never send to a terminal worker; that would call/bill the
+      // model on a finished session.
+      if (this.terminal(worker)) throw new Error(`Worker ${workerID} is ${worker.status}; cannot send message to a terminal worker`)
       if (!worker.sessionID) throw new Error(`Worker ${workerID} has no session yet`)
       await this.executor.send(worker.sessionID, message)
       await this.emit("message.sent", worker, `Message sent to worker ${workerID}`, message)

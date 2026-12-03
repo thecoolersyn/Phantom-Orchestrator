@@ -53,12 +53,16 @@ export function statusLabel(status: WorkerStatus): string {
       return "Initializing"
     case "running":
       return "Running"
+    case "paused":
+      return "Paused"
     case "completed":
       return "Completed"
     case "failed":
       return "Failed"
     case "cancelled":
       return "Cancelled"
+    default:
+      return status
   }
 }
 

@@ -3,12 +3,26 @@ import type { Context } from "@opencode/plugin/promise/plugin"
 import { WorkerManager } from "./agents/worker-manager.js"
 import type { SessionPort } from "./agents/worker-executor.js"
 import { loadConfig, defaultStorageDirectory } from "./config/loader.js"
-import type { PhantomConfig } from "./core/types.js"
+import type { OrchestratorMode, PhantomConfig } from "./core/types.js"
 import { ActivityTracker } from "./monitoring/activity-tracker.js"
 import { EventCollector, type EventSource } from "./monitoring/event-collector.js"
 import { OrchestratorController } from "./orchestrator/controller.js"
 import { createOrchestratorTools, ORCHESTRATOR_TOOL_IDS } from "./orchestrator/decision-tools.js"
 import { ORCHESTRATOR_INSTRUCTIONS, WORKER_AGENT_DESCRIPTION, WORKER_AGENT_SYSTEM } from "./orchestrator/instructions.js"
+import { ExecutionTracker, phantomLogger } from "./orchestrator/execution-tracker.js"
+import {
+  PromptInjector,
+  classifyPromptSource,
+  constructOrchestratorNote,
+  isOrchestratorAgent,
+  isOrchestratorModeActive,
+  PHANTOM_INTERNAL_METADATA_KEY,
+  PHANTOM_INJECTION_METADATA_KEY,
+  PHANTOM_ORIGIN_METADATA_KEY,
+  PHANTOM_PROMPT_INJECTION_LOG,
+  ORCHESTRATOR_AGENT_ID,
+  type OriginalUserMessage,
+} from "./orchestrator/prompt-injection.js"
 import { Phantom } from "./rpc.js"
 import { CustomModels } from "./routing/custom-models.js"
 import { ModelRouter } from "./routing/model-router.js"
@@ -16,10 +30,42 @@ import { PhantomRouterAdapter } from "./routing/phantom-router-adapter.js"
 import type { DiscoveryPort, ModelInfoLike, ProviderInfoLike } from "./routing/provider-registry.js"
 import { HistoryStore } from "./storage/database.js"
 import { jsonSafe } from "./utils/json.js"
+import { shortID } from "./utils/id.js"
 import { CostCalculator } from "./usage/cost-calculator.js"
 import { TokenTracker } from "./usage/token-tracker.js"
 import { CommunicationBroker } from "./communication/broker.js"
 import { createAgentCommunicationTools } from "./communication/tools.js"
+
+/** Derive a stable key for the latest user message in a context request. */
+function currentUserMessageKey(messages: readonly unknown[] | undefined): string {
+  if (!Array.isArray(messages) || messages.length === 0) return ""
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const message = messages[index] as { type?: string; role?: string; id?: unknown; metadata?: Record<string, unknown> } | undefined
+    if (!message) continue
+    // Skip Phantom-internal messages; they are not new user requests.
+    if ((message.metadata ?? {}).phantomInternal === true) continue
+    if ((message.metadata ?? {}).phantomOrigin === "continuation") continue
+    const isUser = message.type === "user" || message.role === "user"
+    if (!isUser) continue
+    if (typeof message.id === "string") return message.id
+    if (typeof message.metadata?.id === "string") return message.metadata.id
+    const text = extractMessageText(message)
+    return `txt:${text.length}:${text.slice(0, 64)}`
+  }
+  return ""
+}
+
+function extractMessageText(message: unknown): string {
+  const m = message as { content?: unknown; text?: unknown }
+  if (typeof m.text === "string") return m.text
+  if (typeof m.content === "string") return m.content
+  if (Array.isArray(m.content)) {
+    return m.content
+      .map((part) => (typeof (part as { text?: unknown })?.text === "string" ? (part as { text: string }).text : ""))
+      .join(" ")
+  }
+  return ""
+}
 
 function sessionPort(ctx: Context): SessionPort {
   return {
@@ -35,7 +81,16 @@ function sessionPort(ctx: Context): SessionPort {
       return { id: session.id }
     },
     prompt: async (input) => {
-      await ctx.session.prompt(input as never)
+      // sessionPort is used for worker sessions + internal sends. Mark internal
+      // origin so the `prompt` hook never injects the parent note here.
+      await ctx.session.prompt({
+        ...(input as Record<string, unknown>),
+        metadata: {
+          [PHANTOM_INTERNAL_METADATA_KEY]: true,
+          [PHANTOM_ORIGIN_METADATA_KEY]: "worker",
+          ...((input.metadata ?? {}) as Record<string, unknown>),
+        },
+      } as never)
     },
     interrupt: async (input) => {
       const result = await ctx.session.interrupt(input as never)
@@ -169,9 +224,68 @@ export default Plugin.define({
     })
     await broker.init()
 
-    const controller = new OrchestratorController({ config, manager, router, activity, usage, store, broker })
+    const controller = new OrchestratorController({
+      config,
+      manager,
+      router,
+      activity,
+      usage,
+      store,
+      broker,
+      // Prompt the orchestrator (parent) session after worker completion so
+      // results are integrated and a user-facing response is delivered.
+      promptOrchestrator: async (sessionID, text) => {
+        await ctx.session.prompt({
+          sessionID,
+          text,
+          delivery: "steer",
+          // Internal orchestration continuation: NOT a new user request.
+          // Must not trigger duplicate orchestrator-note injection.
+          metadata: {
+            [PHANTOM_INTERNAL_METADATA_KEY]: true,
+            [PHANTOM_ORIGIN_METADATA_KEY]: "continuation",
+            [PHANTOM_INJECTION_METADATA_KEY]: "injected",
+          },
+        } as never)
+      },
+      // Shared execution tracker for origin tracking, per-session locks,
+      // idempotency, and continuation guards.
+      executionTracker: new ExecutionTracker(),
+    })
 
     const disposers: Array<{ dispose(): Promise<void> }> = []
+
+    /** Orchestration mode tracked for the native agent and mode commands. */
+    let orchestratorMode: OrchestratorMode = config.orchestration.mode === "manual" ? "manual" : "automatic"
+    manager.setOrchestratorMode(orchestratorMode)
+
+    // Mandatory orchestrator prompt injection tracking (exactly-once per user request).
+    const promptInjector = new PromptInjector()
+    /** sessionID -> messageID ("" if unknown) for pending new user requests. */
+    const pendingMessageIDs = new Map<string, string>()
+
+    // Register native primary agent "phantom-orchestrator" in the /agents selector.
+    const orchestratorAgentRegistration = await ctx.agent.transform((editor) => {
+      const existing = editor.get(ORCHESTRATOR_AGENT_ID)
+      if (existing) {
+        editor.update(ORCHESTRATOR_AGENT_ID, (agent) => {
+          agent.name = "Phantom Orchestrator" as never
+          agent.mode = "primary"
+          agent.hidden = false
+          agent.description = "Native orchestrator agent that delegates work to dynamic workers and monitors their progress."
+          agent.system = ORCHESTRATOR_INSTRUCTIONS
+        })
+      } else {
+        editor.update(ORCHESTRATOR_AGENT_ID, (agent) => {
+          agent.name = "Phantom Orchestrator" as never
+          agent.mode = "primary"
+          agent.hidden = false
+          agent.description = "Native orchestrator agent that delegates work to dynamic workers and monitors their progress."
+          agent.system = ORCHESTRATOR_INSTRUCTIONS
+        })
+      }
+    })
+    disposers.push(orchestratorAgentRegistration)
 
     // AgentEditor can only update existing agents; it cannot create one. If the
     // configured worker agent is not registered by the host, fall back to an
@@ -268,19 +382,251 @@ export default Plugin.define({
     })
     disposers.push(agentToolRegistration)
 
+    // Mode commands: /orchestrator-mode, /normal-mode, /orchestrator-status
+    const commandRegistration = await ctx.command.transform((editor) => {
+      editor.add({
+        name: "orchestrator-mode",
+        description: "Switch Phantom Orchestrator to orchestration mode: the selected model delegates work to workers and monitors them.",
+        execute: async () => {
+          orchestratorMode = "automatic"
+          manager.setOrchestratorMode("automatic") // BUG-007
+          await activity.emit({
+            kind: "orchestration.info",
+            message: "Orchestrator mode set to automatic: delegation and worker monitoring are active.",
+          })
+        },
+      })
+      editor.add({
+        name: "normal-mode",
+        description: "Switch Phantom Orchestrator to normal mode: no orchestrator note injection and worker creation is disabled; work directly.",
+        execute: async () => {
+          orchestratorMode = "normal"
+          manager.setOrchestratorMode("normal") // BUG-007
+          await activity.emit({
+            kind: "orchestration.info",
+            message: "Orchestrator mode set to normal: no automatic delegation; worker creation is disabled until orchestrator mode is re-enabled.",
+          })
+        },
+      })
+      editor.add({
+        name: "orchestrator-status",
+        description: "Show the current Phantom Orchestrator mode, worker count, and activity summary.",
+        execute: async (input) => {
+          const workers = manager.summaries()
+          const active = workers.filter((w) =>
+            ["initializing", "running", "waiting-for-tool", "waiting-for-orchestrator", "paused"].includes(w.status),
+          ).length
+          const completed = workers.filter((w) => w.status === "completed").length
+          const failed = workers.filter((w) => w.status === "failed").length
+          const paused = workers.filter((w) => w.status === "paused").length
+          await ctx.session.prompt({
+            sessionID: input.sessionID,
+            text: [
+              `PHANTOM ORCHESTRATOR STATUS`,
+              `Mode: ${orchestratorMode}`,
+              `Workers: ${workers.length} total, ${active} active, ${completed} completed, ${failed} failed, ${paused} paused`,
+              `Native agent: phantom-orchestrator (primary, visible in /agents)`,
+            ].join("\n"),
+            delivery: "steer",
+            // Internal orchestration status notice: not a new user request.
+            metadata: {
+              [PHANTOM_INTERNAL_METADATA_KEY]: true,
+              [PHANTOM_ORIGIN_METADATA_KEY]: "system",
+              [PHANTOM_INJECTION_METADATA_KEY]: "injected",
+            },
+          } as never)
+        },
+      })
+    })
+    disposers.push(commandRegistration)
+
+    // Mandatory orchestrator prompt injection.
+    //
+    // Step 1-3: `prompt` hook (earliest interception, before model submission)
+    // captures the complete original user message verbatim (text, files,
+    // agents, skills, metadata), constructs the orchestrator note using the
+    // current runtime tool inventory, and marks injection pending.
+    // Step 4: `context` hook (non-user-facing) submits note + original in the
+    // same logical model execution, exactly once per new user request.
+    //
+    // No second competing prompt execution is created; augmentation only.
+    const promptHook = await ctx.session.hook("prompt", async (event) => {
+      try {
+        const sessionID = String(event.sessionID)
+        const messageID = event.messageID ? String(event.messageID) : ""
+        const md = (event.metadata ?? {}) as Record<string, unknown>
+
+        // SessionPrompt has no `agent` field; query the session for active agent.
+        let activeAgentID = ""
+        try {
+          const info = (await ctx.session.get({ sessionID } as never)) as { agent?: string }
+          activeAgentID = String(info?.agent ?? "")
+        } catch {
+          // Unknown active agent; treat conservatively below.
+        }
+
+        const isWorkerSession =
+          activeAgentID === workerAgentID || manager.list().some((w) => w.sessionID === sessionID)
+
+        // Internal orchestration messages must not trigger duplicate injection.
+        const source = classifyPromptSource({
+          sessionID,
+          metadata: md,
+          delivery: typeof event.delivery === "string" ? event.delivery : undefined,
+          isWorkerSession,
+          activeAgentID,
+          workerAgentID,
+        })
+
+        const orchestratorActive =
+          isOrchestratorModeActive(orchestratorMode) &&
+          isOrchestratorAgent(activeAgentID, workerAgentID) &&
+          !isWorkerSession
+
+        if (source !== "user" || !orchestratorActive) {
+          promptInjector.markSkipped(sessionID, messageID)
+          return // pass through unchanged
+        }
+
+        // Preserve original verbatim; do NOT mutate event.prompt.
+        const original: OriginalUserMessage = {
+          text: typeof event.prompt?.text === "string" ? event.prompt.text : "",
+          files: Array.isArray(event.prompt?.files) ? (event.prompt.files as unknown[]) : undefined,
+          agents: Array.isArray((event.prompt as { agents?: unknown[] })?.agents)
+            ? (event.prompt as { agents?: unknown[] }).agents
+            : undefined,
+          skills: Array.isArray((event.prompt as { skills?: unknown[] })?.skills)
+            ? (event.prompt as { skills?: unknown[] }).skills
+            : undefined,
+          metadata: md,
+        }
+
+        // Capture + construct (tools inventory filled in at context time).
+        promptInjector.captureUserRequest(sessionID, messageID, activeAgentID, true, original, [], "user")
+        pendingMessageIDs.set(sessionID, messageID)
+      } catch (error) {
+        // Failure handling: never silently submit without the note; log with
+        // session + execution identifiers; no recursive retry.
+        const sessionID = String((event as { sessionID?: unknown })?.sessionID ?? "unknown")
+        const messageID = (event as { messageID?: unknown })?.messageID
+        console.error(
+          `${PHANTOM_PROMPT_INJECTION_LOG} injection failed session=${sessionID} messageID=${String(messageID ?? "")} error=${String(error)}`,
+        )
+        // Safe explicit fallback: leave original untouched; rely on context
+        // injection attempt; do not create a recursive retry.
+      }
+    })
+    disposers.push(promptHook)
+
     const contextHook = await ctx.session.hook("context", (event) => {
       const selected = event.model
-      controller.noteModel(event.sessionID, { providerID: selected.providerID, id: selected.id, variant: selected.variant })
-      if (String(event.agent) === workerAgentID) {
+      const sessionID = String(event.sessionID)
+      controller.noteModel(sessionID, { providerID: selected.providerID, id: selected.id, variant: selected.variant })
+      const isWorkerSession = String(event.agent) === workerAgentID || manager.list().some((w) => w.sessionID === sessionID)
+
+      // Worker executions receive worker-specific instructions + task, NOT the
+      // parent orchestrator note; strip orchestrator tools.
+      if (isWorkerSession) {
         for (const id of ORCHESTRATOR_TOOL_IDS) delete event.tools[id]
         return
       }
-      event.system.push({ type: "text", text: ORCHESTRATOR_INSTRUCTIONS } as never)
+
+      // Normal mode: no orchestrator note. Respect explicit agent changes.
+      if (!isOrchestratorModeActive(orchestratorMode)) return
+      if (!isOrchestratorAgent(String(event.agent), workerAgentID)) return
+
+      // Exactly-once per new user request. `context` has no messageID; use the
+      // pending messageID captured by `prompt`, else derive from messages.
+      const pending = pendingMessageIDs.get(sessionID)
+      const messageID = pending ?? currentUserMessageKey(event.messages)
+      if (promptInjector.isInjected(sessionID, messageID)) return // not on tool finish/continuation
+      // Only inject for a NEW USER REQUEST. With no pending `prompt`-captured
+      // request, once we've injected for this session this is a tool-finish /
+      // continuation / internal model step — skip duplicate injection.
+      if (pending === undefined && promptInjector.hasAnyInjected(sessionID)) return
+
+      try {
+        const note = constructOrchestratorNote(Object.keys(event.tools ?? {}))
+        const injectionCtx = promptInjector.context(sessionID, messageID)
+        event.system.push({
+          type: "text",
+          text: note.text,
+          metadata: {
+            phantomInjected: true,
+            origin: "system",
+            injectionStatus: "injected",
+            executionID: injectionCtx?.executionID,
+            sessionID,
+            messageID,
+            activeAgentID: String(event.agent),
+            orchestratorModeActive: true,
+          },
+        } as never)
+        promptInjector.markInjected(sessionID, messageID)
+        pendingMessageIDs.delete(sessionID)
+        phantomLogger.userPromptReceived(sessionID, injectionCtx?.executionID ?? shortID("exec"), "user")
+      } catch (error) {
+        // Failure handling: do NOT silently submit without note; log; no recursive retry.
+        promptInjector.markFailed(sessionID, messageID, error)
+        console.error(
+          `${PHANTOM_PROMPT_INJECTION_LOG} injection failed session=${sessionID} messageID=${messageID} error=${String(error)}`,
+        )
+      }
     })
     disposers.push(contextHook)
 
+    // Subagent interception: register any natively forked child session as a
+    // Phantom worker so the orchestrator can observe and manage it.
+    const forkHook = await ctx.session.hook("fork", async (event) => {
+      const { sessionID } = event
+      let parentID: string | undefined
+      try {
+        const info = await ctx.session.get({ sessionID } as never)
+        parentID = (info as { parentID?: string }).parentID
+      } catch {
+        return
+      }
+      if (!parentID) return
+      const parentWorker = manager.list().find((w) => w.sessionID === parentID)
+      if (!parentWorker) return
+      try {
+        // BUG-018: bind the worker to the forked sessionID; do NOT spawn a
+        // second session. Events from the forked session then match.
+        const worker = await manager.adoptSession({
+          sessionID,
+          taskID: parentWorker.taskID,
+          description: `Subagent child of ${parentWorker.workerID}`,
+          title: `Subagent`,
+          model: parentWorker.model,
+          mode: "follow",
+          files: [],
+          orchestratorSessionID: parentID,
+          orchestratorModel: parentWorker.model,
+        })
+        await activity.emit({
+          kind: "worker.started",
+          workerID: worker.workerID,
+          taskID: parentWorker.taskID,
+          sessionID,
+          model: parentWorker.model,
+          message: `Native subagent session ${sessionID} registered as worker ${worker.workerID}`,
+        })
+        phantomLogger.workerRegistered(parentID, shortID("exec"), worker.workerID, "worker")
+      } catch {
+        // A fork that cannot be registered as a worker is still observed.
+      }
+    })
+    disposers.push(forkHook)
+
     const beforeHook = await ctx.tool.hook("execute.before", (event) => {
       if (ORCHESTRATOR_TOOL_IDS.includes(event.tool)) return
+      phantomLogger.toolExecutionStarted(
+        event.sessionID,
+        shortID("exec"),
+        event.id,
+        "worker",
+        event.tool,
+      )
       void manager
         .recordTool({
           sessionID: event.sessionID,
@@ -412,6 +758,7 @@ export default Plugin.define({
       kind: "orchestration.info",
       message: "Phantom Orchestrator loaded. The selected model remains the sole orchestrator; no planner agent exists.",
     })
+    phantomLogger.sessionStarted("orchestrator", shortID("exec"), "system")
 
     return () => {
       collector.stop()

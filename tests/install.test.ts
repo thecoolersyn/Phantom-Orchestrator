@@ -10,11 +10,18 @@ const EXPECTED_ORCHESTRATOR_TOOL_NAMES = [
   "spawn_worker",
   "queue_agent",
   "list_workers",
+  "list_all",
   "get_worker_status",
+  "inspect",
   "send_message",
-  "collect_results",
+  "nudge",
+  "pause",
+  "resume",
   "terminate_worker",
+  "cancel",
+  "collect_results",
   "get_usage",
+  "reply",
 ]
 
 const EXPECTED_AGENT_TOOL_NAMES = [
@@ -92,6 +99,15 @@ async function setupWithMock() {
       },
       hook: async (name: string, callback: (event: any) => any) => {
         hooks.set(name, [...(hooks.get(name) ?? []), callback])
+        return registration()
+      },
+    },
+    command: {
+      transform: async (callback: (editor: any) => void) => {
+        callback({
+          add: (definition: any) => {},
+          list: () => [],
+        })
         return registration()
       },
     },
@@ -176,6 +192,7 @@ describe("plugin installation", () => {
     expect([...tools.keys()].sort()).toEqual([...EXPECTED_TOOL_NAMES].sort())
     expect(agents.size).toBeGreaterThan(0)
     expect(hooks.get("context")).toHaveLength(1)
+    expect(hooks.get("fork")).toHaveLength(1)
     expect(hooks.get("execute.before")).toHaveLength(1)
     expect(hooks.get("execute.after")).toHaveLength(1)
     expect([...rpcHandlers.keys()].sort()).toEqual(
@@ -227,7 +244,13 @@ describe("plugin installation", () => {
     }
     contextHook(orchestratorEvent)
     expect(orchestratorTools).toHaveProperty("orchestrator_delegate")
-    expect(orchestratorEvent.system).toEqual([{ type: "text", text: ORCHESTRATOR_INSTRUCTIONS }])
+    expect(orchestratorEvent.system).toHaveLength(1)
+    const injected = orchestratorEvent.system[0] as { type: string; text: string }
+    expect(injected.type).toBe("text")
+    expect(injected.text).toContain("[ORCHESTRATOR SYSTEM NOTE]")
+    expect(injected.text).toContain("[AVAILABLE TOOLS]")
+    expect(injected.text).toContain(ORCHESTRATOR_INSTRUCTIONS)
+    expect(injected.text).toContain("[ORIGINAL USER REQUEST]")
 
     await dispose?.()
   })
@@ -240,5 +263,147 @@ describe("plugin installation", () => {
       expect(value).toBe("[redacted]")
     }
     await dispose?.()
+  })
+})
+
+describe("mandatory orchestrator prompt injection", () => {
+  async function makeEvents(agent = "phantom-orchestrator") {
+    const { hooks, dispose, ctx } = await setupWithMock()
+    const promptHook = hooks.get("prompt")![0]!
+    const contextHook = hooks.get("context")![0]!
+    return { promptHook, contextHook, dispose, ctx }
+  }
+
+  function contextEvent(sessionID: string, agent = "phantom-orchestrator") {
+    return {
+      sessionID,
+      agent,
+      model: { providerID: "opencode", id: "free" },
+      tools: { orchestrator_delegate: {} },
+      system: [] as unknown[],
+      messages: [] as unknown[],
+    }
+  }
+
+  // 1. Selecting orchestrator mode + message injects note before request.
+  it("selecting orchestrator mode injects note before the request", async () => {
+    const { promptHook, contextHook, dispose } = await makeEvents()
+    await promptHook({ sessionID: "s1", messageID: "m1", prompt: { text: "hello" }, delivery: "steer" })
+    const ev = contextEvent("s1")
+    contextHook(ev)
+    expect(ev.system.length).toBe(1)
+    const text = (ev.system[0] as { text: string }).text
+    expect(text).toContain("[ORCHESTRATOR SYSTEM NOTE]")
+    expect(text.indexOf("[ORCHESTRATOR SYSTEM NOTE]")).toBeLessThan(text.indexOf("[ORIGINAL USER REQUEST]"))
+    await dispose?.()
+  })
+
+  // 2. Sending a second user message injects the note again.
+  it("a second user message injects the note again", async () => {
+    const { promptHook, contextHook, dispose } = await makeEvents()
+    await promptHook({ sessionID: "s1", messageID: "m1", prompt: { text: "first" }, delivery: "steer" })
+    contextHook(contextEvent("s1"))
+    const ev2 = contextEvent("s1")
+    await promptHook({ sessionID: "s1", messageID: "m2", prompt: { text: "second" }, delivery: "steer" })
+    contextHook(ev2)
+    expect(ev2.system.length).toBe(1)
+    await dispose?.()
+  })
+
+  // 3. Starting a new session in orchestrator mode injects.
+  it("a new session in orchestrator mode injects", async () => {
+    const { promptHook, contextHook, dispose } = await makeEvents()
+    await promptHook({ sessionID: "new-session", messageID: "m1", prompt: { text: "hi" }, delivery: "steer" })
+    const ev = contextEvent("new-session")
+    contextHook(ev)
+    expect(ev.system.length).toBe(1)
+    await dispose?.()
+  })
+
+  // 4. Resuming an orchestrator session injects for next NEW user request.
+  it("resuming injects for the next new user request", async () => {
+    const { promptHook, contextHook, dispose } = await makeEvents()
+    await promptHook({ sessionID: "s1", messageID: "m1", prompt: { text: "first" }, delivery: "steer" })
+    contextHook(contextEvent("s1"))
+    await promptHook({ sessionID: "s1", messageID: "m9", prompt: { text: "resume request" }, delivery: "steer" })
+    const ev = contextEvent("s1")
+    contextHook(ev)
+    expect(ev.system.length).toBe(1)
+    await dispose?.()
+  })
+
+  // 5. Worker tool calls do not trigger duplicate parent-note injection.
+  it("worker tool calls do not trigger duplicate parent-note injection", async () => {
+    const { contextHook, dispose } = await makeEvents()
+    const parent = contextEvent("s1")
+    contextHook(parent)
+    expect(parent.system.length).toBe(1)
+    // tool finish fires context again for same request — already injected
+    const again = contextEvent("s1")
+    contextHook(again)
+    expect(again.system.length).toBe(0)
+    // worker session gets no parent note + orchestrator tools stripped
+    const workerEv = { sessionID: "w1", agent: "phantom.worker", model: { providerID: "opencode", id: "free" }, tools: { orchestrator_delegate: {} }, system: [] as unknown[] }
+    contextHook(workerEv)
+    expect(workerEv.system.length).toBe(0)
+    expect(workerEv.tools).not.toHaveProperty("orchestrator_delegate")
+    await dispose?.()
+  })
+
+  // 6. Worker responses do not trigger duplicate injection.
+  it("worker responses do not trigger duplicate injection", async () => {
+    const { promptHook, contextHook, dispose } = await makeEvents()
+    await promptHook({ sessionID: "s1", messageID: "m1", prompt: { text: "go" }, delivery: "steer" })
+    contextHook(contextEvent("s1"))
+    // worker session event
+    const workerEv = { sessionID: "w1", agent: "phantom.worker", model: { providerID: "opencode", id: "free" }, tools: {}, system: [] as unknown[] }
+    contextHook(workerEv)
+    expect(workerEv.system.length).toBe(0)
+    await dispose?.()
+  })
+
+  // 7. Continuation events do not trigger duplicate injection.
+  it("continuation events do not trigger duplicate injection", async () => {
+    const { promptHook, contextHook, dispose } = await makeEvents()
+    await promptHook({ sessionID: "s1", messageID: "m1", prompt: { text: "go" }, delivery: "steer" })
+    contextHook(contextEvent("s1"))
+    // Phantom-internal continuation prompt (not a new user request)
+    await promptHook({ sessionID: "s1", messageID: "m2", prompt: { text: "worker done" }, delivery: "steer", metadata: { phantomInternal: true, phantomOrigin: "continuation", phantomInjection: "injected" } })
+    const ev = contextEvent("s1")
+    contextHook(ev)
+    expect(ev.system.length).toBe(0) // no duplicate parent-note injection
+    await dispose?.()
+  })
+
+  // 8. Build does not unexpectedly replace the orchestrator.
+  it("does not auto-switch agent / Build does not replace orchestrator", async () => {
+    const { promptHook, contextHook, dispose, ctx } = await makeEvents()
+    const switchAgent = vi.fn()
+    ;(ctx as { session: { switchAgent?: unknown } }).session.switchAgent = switchAgent
+    await promptHook({ sessionID: "s1", messageID: "m1", prompt: { text: "hi" }, delivery: "steer" })
+    contextHook(contextEvent("s1"))
+    // Parent orchestrator is never replaced; switchAgent is never called.
+    expect(switchAgent).not.toHaveBeenCalled()
+    await dispose?.()
+  })
+
+  // 9. Original attachments and message content remain intact.
+  it("original attachments and message content remain intact", async () => {
+    const { promptHook, dispose } = await makeEvents()
+    const original = { text: "look at this", files: [{ uri: "file:///x.png", source: { type: "uri", uri: "file:///x.png" }, name: "x.png" }], agents: [], skills: [] }
+    const frozen = JSON.parse(JSON.stringify(original))
+    await promptHook({ sessionID: "s1", messageID: "m1", prompt: original, delivery: "steer" })
+    // event.prompt not mutated
+    expect(original).toEqual(frozen)
+    await dispose?.()
+  })
+
+  // 10. Normal mode does not receive the orchestrator note.
+  it("normal mode does not receive the orchestrator note", async () => {
+    // Pure guard: normal mode => inactive => no injection.
+    const { isOrchestratorModeActive } = await import("../src/orchestrator/prompt-injection.js")
+    expect(isOrchestratorModeActive("normal")).toBe(false)
+    expect(isOrchestratorModeActive("automatic")).toBe(true)
+    expect(isOrchestratorModeActive("manual")).toBe(true)
   })
 })

@@ -53,13 +53,18 @@ export function createOrchestratorTools(controller: OrchestratorController): Too
     description: string,
     input: Record<string, unknown>,
     execute: (input: unknown, sessionID: string) => Promise<string>,
+    workerOnly = false,
   ): ToolDefinitionLike => ({
     name,
     description,
     input,
     options: { namespace: "orchestrator", codemode: true },
     execute: async (raw, context) => {
-      if (!controller.isOrchestratorSession(context.sessionID)) {
+      if (workerOnly) {
+        if (controller.isOrchestratorSession(context.sessionID)) {
+          throw new Error("orchestrator_reply is only available inside worker sessions")
+        }
+      } else if (!controller.isOrchestratorSession(context.sessionID)) {
         throw new Error("orchestrator tools are only available in orchestrator sessions")
       }
       return { content: await execute(raw, context.sessionID) }
@@ -101,8 +106,24 @@ export function createOrchestratorTools(controller: OrchestratorController): Too
       async () => controller.listWorkers(),
     ),
     tool(
+      "list_all",
+      "List every worker with status, model, usage and progress. Alias for orchestrator_list_workers.",
+      { type: "object", additionalProperties: false },
+      async () => controller.listWorkers(),
+    ),
+    tool(
       "get_worker_status",
       "Get full observable detail for one worker, including activity, tools, usage and final result.",
+      { type: "object", properties: { workerID: { type: "string" } }, required: ["workerID"], additionalProperties: false },
+      async (raw) => {
+        const input = cast(raw)
+        if (!input.workerID) throw new Error("workerID is required")
+        return controller.getWorkerStatus(String(input.workerID))
+      },
+    ),
+    tool(
+      "inspect",
+      "Inspect one worker in detail: current status, tool history, usage, result, and recent activity.",
       { type: "object", properties: { workerID: { type: "string" } }, required: ["workerID"], additionalProperties: false },
       async (raw) => {
         const input = cast(raw)
@@ -126,16 +147,42 @@ export function createOrchestratorTools(controller: OrchestratorController): Too
       },
     ),
     tool(
-      "collect_results",
-      "Collect results from completed workers. Pass workerIDs or omit to collect all completed workers.",
+      "nudge",
+      "Send a concise nudge to a running worker to refocus or adjust course.",
       {
         type: "object",
-        properties: { workerIDs: { type: "array", items: { type: "string" } } },
+        properties: { workerID: { type: "string" }, message: { type: "string" } },
+        required: ["workerID", "message"],
         additionalProperties: false,
       },
       async (raw) => {
         const input = cast(raw)
-        return controller.collectResults(Array.isArray(input.workerIDs) ? input.workerIDs.map(String) : undefined)
+        if (!input.workerID || !input.message) throw new Error("workerID and message are required")
+        return controller.sendMessage(String(input.workerID), String(input.message))
+      },
+    ),
+    tool(
+      "pause",
+      "Pause a running worker. The worker stops executing but is not cancelled; resume with resume.",
+      { type: "object", properties: { workerID: { type: "string" } }, required: ["workerID"], additionalProperties: false },
+      async (raw) => {
+        const input = cast(raw)
+        if (!input.workerID) throw new Error("workerID is required")
+        const ok = await controller.pauseWorker(String(input.workerID))
+        if (!ok) throw new Error(`Unknown or non-pausable worker ${input.workerID}`)
+        return JSON.stringify({ workerID: input.workerID, status: "paused", message: "Worker paused" })
+      },
+    ),
+    tool(
+      "resume",
+      "Resume a paused worker. The worker re-enters the queue and starts when a concurrency slot is available.",
+      { type: "object", properties: { workerID: { type: "string" } }, required: ["workerID"], additionalProperties: false },
+      async (raw) => {
+        const input = cast(raw)
+        if (!input.workerID) throw new Error("workerID is required")
+        const ok = await controller.resumeWorker(String(input.workerID))
+        if (!ok) throw new Error(`Unknown or non-resumable worker ${input.workerID}`)
+        return JSON.stringify({ workerID: input.workerID, status: "queued", message: "Worker resumed" })
       },
     ),
     tool(
@@ -146,6 +193,29 @@ export function createOrchestratorTools(controller: OrchestratorController): Too
         const input = cast(raw)
         if (!input.workerID) throw new Error("workerID is required")
         return controller.terminateWorker(String(input.workerID))
+      },
+    ),
+    tool(
+      "cancel",
+      "Cancel a worker and mark it cancelled. Alias for terminate_worker.",
+      { type: "object", properties: { workerID: { type: "string" } }, required: ["workerID"], additionalProperties: false },
+      async (raw) => {
+        const input = cast(raw)
+        if (!input.workerID) throw new Error("workerID is required")
+        return controller.terminateWorker(String(input.workerID))
+      },
+    ),
+    tool(
+      "collect_results",
+      "Collect results from completed workers. Pass workerIDs or omit to collect all completed workers.",
+      {
+        type: "object",
+        properties: { workerIDs: { type: "array", items: { type: "string" } } },
+        additionalProperties: false,
+      },
+      async (raw) => {
+        const input = cast(raw)
+        return controller.collectResults(Array.isArray(input.workerIDs) ? input.workerIDs.map(String) : undefined)
       },
     ),
     tool(
@@ -161,6 +231,33 @@ export function createOrchestratorTools(controller: OrchestratorController): Too
         return controller.getUsage(input.taskID ? String(input.taskID) : undefined)
       },
     ),
+    tool(
+      "reply",
+      "Worker-only tool: reply to the orchestrator with a status update, finding, or question. Only callable from recognized Phantom subagent sessions.",
+      {
+        type: "object",
+        properties: { workerID: { type: "string" }, message: { type: "string" }, type: { type: "string", enum: ["status", "finding", "question", "assistance_request"] } },
+        required: ["workerID", "message"],
+        additionalProperties: false,
+      },
+      async (raw, sessionID) => {
+        const input = cast(raw)
+        if (!input.workerID || !input.message) throw new Error("workerID and message are required")
+        // Reverse guard: only worker sessions may call this tool.
+        if (controller.isOrchestratorSession(sessionID)) {
+          throw new Error("reply is only available inside worker sessions")
+        }
+        // BUG-014: bind workerID to the caller's session; never trust a
+        // caller-supplied workerID. A worker may only reply as itself.
+        const identity = controller.identityForSession(sessionID)
+        if (!identity) throw new Error("calling session is not a recognized worker")
+        if (identity.workerID !== String(input.workerID)) {
+          throw new Error(`workerID mismatch: caller is ${identity.workerID}, cannot reply as ${input.workerID}`)
+        }
+        return controller.replyFromWorker(identity.workerID, String(input.message), input.type ?? "status")
+      },
+      true,
+    ),
   ]
 }
 
@@ -169,9 +266,16 @@ export const ORCHESTRATOR_TOOL_IDS = [
   "orchestrator_spawn_worker",
   "orchestrator_queue_agent",
   "orchestrator_list_workers",
+  "orchestrator_list_all",
   "orchestrator_get_worker_status",
+  "orchestrator_inspect",
   "orchestrator_send_message",
-  "orchestrator_collect_results",
+  "orchestrator_nudge",
+  "orchestrator_pause",
+  "orchestrator_resume",
   "orchestrator_terminate_worker",
+  "orchestrator_cancel",
+  "orchestrator_collect_results",
   "orchestrator_get_usage",
+  "orchestrator_reply",
 ]

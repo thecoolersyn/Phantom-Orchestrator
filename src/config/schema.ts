@@ -169,6 +169,20 @@ function bool(value: unknown, name: string, warnings: string[]): boolean | undef
   return value
 }
 
+// BUG-005: invalid known values must fall back to defaults, not be retained
+// from a pre-validation merge. These helpers assign `num ?? default`.
+// `null`/`undefined` (absent) also resolve to the provided default.
+
+/** Read a numeric known key, resetting invalid/absent values to `fallback`. */
+function numOr(value: unknown, name: string, warnings: string[], fallback: number, min = 0): number {
+  return num(value, name, warnings, min) ?? fallback
+}
+
+/** Read a boolean known key, resetting invalid/absent values to `fallback`. */
+function boolOr(value: unknown, name: string, warnings: string[], fallback: boolean): boolean {
+  return bool(value, name, warnings) ?? fallback
+}
+
 /**
  * Validate and normalize user configuration. Unknown keys are preserved so
  * future settings survive a round trip, but invalid known values fall back.
@@ -200,8 +214,7 @@ export function validateConfig(input: unknown): ConfigValidation {
   const maxRetained = num(orch.maxRetainedWorkers, "orchestration.maxRetainedWorkers", warnings, 1)
   config.orchestration.maxRetainedWorkers = Math.floor(maxRetained ?? DEFAULT_CONFIG.orchestration.maxRetainedWorkers)
   for (const key of ["parallelExecution", "allowDynamicWorkers", "requireUserApprovalForPaidModels"] as const) {
-    const value = bool(orch[key], `orchestration.${key}`, warnings)
-    if (value !== undefined) config.orchestration[key] = value
+    config.orchestration[key] = boolOr(orch[key], `orchestration.${key}`, warnings, DEFAULT_CONFIG.orchestration[key])
   }
   if (typeof orch.workerAgent === "string" && orch.workerAgent) config.orchestration.workerAgent = orch.workerAgent
 
@@ -212,20 +225,24 @@ export function validateConfig(input: unknown): ConfigValidation {
     config.models.routingMode = "automatic"
   }
   for (const key of ["preferFreeModels", "allowCustomModels", "allowPhantomRouter", "fallbackToOrchestrator"] as const) {
-    const value = bool(models[key], `models.${key}`, warnings)
-    if (value !== undefined) config.models[key] = value
+    config.models[key] = boolOr(models[key], `models.${key}`, warnings, DEFAULT_CONFIG.models[key])
   }
 
   const router = asSection(models.phantomRouter)
   if (typeof router.baseURL === "string") config.models.phantomRouter.baseURL = router.baseURL
   if (typeof router.apiKeyEnv === "string") config.models.phantomRouter.apiKeyEnv = router.apiKeyEnv
-  if (typeof router.modelsPath === "string" && router.modelsPath.startsWith("/")) {
-    config.models.phantomRouter.modelsPath = router.modelsPath
+  if (router.modelsPath !== undefined) {
+    if (typeof router.modelsPath === "string" && router.modelsPath.startsWith("/") && router.modelsPath.length > 1) {
+      config.models.phantomRouter.modelsPath = router.modelsPath
+    } else {
+      // BUG-005: invalid modelsPath falls back to default, not retained.
+      warnings.push("models.phantomRouter.modelsPath must be a string starting with /; using default")
+      config.models.phantomRouter.modelsPath = DEFAULT_CONFIG.models.phantomRouter.modelsPath
+    }
   }
   const timeout = num(router.timeoutMs, "models.phantomRouter.timeoutMs", warnings, 100)
   config.models.phantomRouter.timeoutMs = timeout ?? DEFAULT_CONFIG.models.phantomRouter.timeoutMs
-  const routerEnabled = bool(router.enabled, "models.phantomRouter.enabled", warnings)
-  if (routerEnabled !== undefined) config.models.phantomRouter.enabled = routerEnabled
+  config.models.phantomRouter.enabled = boolOr(router.enabled, "models.phantomRouter.enabled", warnings, DEFAULT_CONFIG.models.phantomRouter.enabled)
   if (router.aliases && typeof router.aliases === "object" && !Array.isArray(router.aliases)) {
     config.models.phantomRouter.aliases = Object.fromEntries(
       Object.entries(router.aliases as Record<string, unknown>).filter(([, v]) => typeof v === "string"),
@@ -292,8 +309,7 @@ export function validateConfig(input: unknown): ConfigValidation {
 
   const usage = asSection(raw.usage)
   for (const key of ["tracking", "trackPerAgent", "trackPerProvider", "trackEstimatedCost"] as const) {
-    const value = bool(usage[key], `usage.${key}`, warnings)
-    if (value !== undefined) config.usage[key] = value
+    config.usage[key] = boolOr(usage[key], `usage.${key}`, warnings, DEFAULT_CONFIG.usage[key])
   }
   for (const key of [
     "maxTaskCost",
@@ -335,8 +351,7 @@ export function validateConfig(input: unknown): ConfigValidation {
 
   const dashboard = asSection(raw.dashboard)
   for (const key of ["enabled", "liveActivity", "showTokenUsage", "showCost"] as const) {
-    const value = bool(dashboard[key], `dashboard.${key}`, warnings)
-    if (value !== undefined) config.dashboard[key] = value
+    config.dashboard[key] = boolOr(dashboard[key], `dashboard.${key}`, warnings, DEFAULT_CONFIG.dashboard[key])
   }
   const maxActivity = num(dashboard.maxActivityEntries, "dashboard.maxActivityEntries", warnings, 1)
   config.dashboard.maxActivityEntries = Math.floor(maxActivity ?? DEFAULT_CONFIG.dashboard.maxActivityEntries)
@@ -349,27 +364,28 @@ export function validateConfig(input: unknown): ConfigValidation {
 
   const security = asSection(raw.security)
   for (const key of ["redactSecrets", "shareContextOnlyWhenRequested", "allowDestructiveTools"] as const) {
-    const value = bool(security[key], `security.${key}`, warnings)
-    if (value !== undefined) config.security[key] = value
+    config.security[key] = boolOr(security[key], `security.${key}`, warnings, DEFAULT_CONFIG.security[key])
   }
 
   const communication = asSection(raw.communication)
   for (const key of ["enabled"] as const) {
-    const value = bool(communication[key], `communication.${key}`, warnings)
-    if (value !== undefined) config.communication[key] = value
+    config.communication[key] = boolOr(communication[key], `communication.${key}`, warnings, DEFAULT_CONFIG.communication[key])
   }
   for (const key of [
     "maxMessagesPerTask",
     "maxMessageChars",
     "rateLimitPerMinute",
     "maxThreadDepth",
-    "deliveryRetries",
     "deliveryTimeoutMs",
     "maxCollaborationDepth",
   ] as const) {
-    const value = num(communication[key], `communication.${key}`, warnings, 1)
-    if (value !== undefined) config.communication[key] = Math.floor(value)
+    // BUG-005: invalid known values fall back to defaults, not retained.
+    config.communication[key] = Math.floor(numOr(communication[key], `communication.${key}`, warnings, DEFAULT_CONFIG.communication[key], 1))
   }
+  // deliveryRetries allows 0 (no retry); invalid values fall back to default. (BUG-005)
+  config.communication.deliveryRetries = Math.floor(
+    numOr(communication.deliveryRetries, "communication.deliveryRetries", warnings, DEFAULT_CONFIG.communication.deliveryRetries, 0),
+  )
 
   const maxConcurrent = config.usage.maxConcurrentWorkers ?? config.orchestration.maxWorkers
   if (config.orchestration.maxWorkers !== maxConcurrent) {

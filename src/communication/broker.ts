@@ -106,7 +106,7 @@ export class CommunicationBroker {
         this.fileEvents.set((value.value as FileCoordinationEvent).id, value.value as FileCoordinationEvent)
         break
     }
-    if (persist) void this.persist(value)
+    if (persist) void this.persist(value).catch(() => undefined)
   }
 
   private persist(value: PersistedValue): Promise<unknown> {
@@ -114,7 +114,17 @@ export class CommunicationBroker {
   }
 
   private notify(message: string, detail?: string): void {
-    this.deps.onActivity?.(message, detail)
+    try {
+      this.deps.onActivity?.(message, detail)
+    } catch {
+      // Activity listeners must never break communication or cause
+      // unhandled rejections (BUG-003).
+    }
+  }
+
+  /** Fire-and-forget send that never produces an unhandled rejection (BUG-003). */
+  private safeSend(input: Parameters<CommunicationBroker["send"]>[0]): void {
+    void this.send(input).catch(() => undefined)
   }
 
   /** Create the default channel workspace for a task (idempotent). */
@@ -133,7 +143,7 @@ export class CommunicationBroker {
         timestamp: this.now(),
       }
       this.channels.set(channel.id, channel)
-      void this.persist({ kind: "channel", value: channel })
+      void this.persist({ kind: "channel", value: channel }).catch(() => undefined)
       created.push(channel)
     }
     return created
@@ -146,7 +156,7 @@ export class CommunicationBroker {
     if (existing) return existing
     const channel: CommunicationChannel = { id, taskID, name, purpose, createdBy, members, timestamp: this.now() }
     this.channels.set(id, channel)
-    void this.persist({ kind: "channel", value: channel })
+    void this.persist({ kind: "channel", value: channel }).catch(() => undefined)
     this.notify(`Channel #${name} created by ${createdBy}`, purpose)
     return channel
   }
@@ -156,7 +166,7 @@ export class CommunicationBroker {
     if (!channel) return false
     if (!channel.members.includes(workerID)) {
       channel.members.push(workerID)
-      void this.persist({ kind: "channel", value: channel })
+      void this.persist({ kind: "channel", value: channel }).catch(() => undefined)
     }
     return true
   }
@@ -250,7 +260,11 @@ export class CommunicationBroker {
         }
       }
     }
-    message.status = delivered ? "delivered" : "failed"
+    // BUG-015: don't overwrite a "read" status with delivered/failed. If the
+    // recipient already retrieved (and read) the message, leave it read.
+    if (message.status !== "read") {
+      message.status = delivered ? "delivered" : "failed"
+    }
     if (!delivered) {
       this.errors++
       message.error = "message could not be delivered to any recipient"
@@ -305,7 +319,7 @@ export class CommunicationBroker {
       if (original) this.responseTimes.push(Math.max(0, this.now() - original.timestamp))
     }
     this.notify(`Message from ${input.from}`, message.body.slice(0, 200))
-    void this.deliver(message)
+    void this.deliver(message).catch(() => undefined)
     return message
   }
 
@@ -362,8 +376,8 @@ export class CommunicationBroker {
       timestamp: this.now(),
     }
     this.findings.set(finding.id, finding)
-    void this.persist({ kind: "finding", value: finding })
-    void this.send({ taskID: input.taskID, from: input.author, to: null, body: `Finding: ${input.title}\n${input.detail}`, type: "finding", channel: input.channel, files: input.files })
+    void this.persist({ kind: "finding", value: finding }).catch(() => undefined)
+    this.safeSend({ taskID: input.taskID, from: input.author, to: null, body: `Finding: ${input.title}\n${input.detail}`, type: "finding", channel: input.channel, files: input.files })
     this.notify(`Finding shared by ${input.author}`, input.title)
     return finding
   }
@@ -406,7 +420,7 @@ export class CommunicationBroker {
     }
     disagreement.proposals.push(proposal)
     await this.persist({ kind: "disagreement", value: disagreement })
-    void this.send({ taskID: input.taskID, from: input.author, to: null, body: `Proposal on ${input.topic}: ${input.proposal}\nRationale: ${input.rationale}`, type: disagreement.proposals.length > 1 ? "disagreement" : "proposal", channel: disagreement.channel, evidence: input.evidence })
+    this.safeSend({ taskID: input.taskID, from: input.author, to: null, body: `Proposal on ${input.topic}: ${input.proposal}\nRationale: ${input.rationale}`, type: disagreement.proposals.length > 1 ? "disagreement" : "proposal", channel: disagreement.channel, evidence: input.evidence })
     this.deps.onOrchestratorNotice?.(`Disagreement on ${input.topic}: ${disagreement.proposals.length} competing proposals. Orchestrator decision required.`)
     this.notify(`Proposal on ${input.topic} from ${input.author}`, input.proposal.slice(0, 200))
     return { proposal, disagreement }
@@ -420,7 +434,7 @@ export class CommunicationBroker {
     disagreement.decidedBy = decidedBy
     disagreement.resolvedAt = this.now()
     await this.persist({ kind: "disagreement", value: disagreement })
-    void this.send({ taskID: disagreement.taskID, from: decidedBy, to: null, body: `Decision on ${disagreement.topic}: ${resolution}`, type: "message", channel: disagreement.channel })
+    this.safeSend({ taskID: disagreement.taskID, from: decidedBy, to: null, body: `Decision on ${disagreement.topic}: ${resolution}`, type: "message", channel: disagreement.channel })
     this.notify(`Orchestrator decided ${disagreement.topic}`, resolution)
     return true
   }
@@ -432,7 +446,7 @@ export class CommunicationBroker {
       timestamp: this.now(),
     }
     this.fileEvents.set(event.id, event)
-    void this.persist({ kind: "file", value: event })
+    void this.persist({ kind: "file", value: event }).catch(() => undefined)
     this.notify(`File ${input.action} by ${input.workerID}`, input.path)
     return event
   }
@@ -490,7 +504,7 @@ export class CommunicationBroker {
     for (const message of this.messages.values()) {
       if (message.taskID === taskID && message.status === "pending") {
         message.status = "cancelled"
-        void this.persist({ kind: "message", value: message })
+        void this.persist({ kind: "message", value: message }).catch(() => undefined)
         cancelled++
       }
     }

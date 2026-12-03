@@ -9,6 +9,7 @@ const BASE_PROGRESS: Record<WorkerStatus, number> = {
   completed: 100,
   failed: 100,
   cancelled: 100,
+  paused: 0,
 }
 
 export class ProgressMonitor {

@@ -286,4 +286,74 @@ describe("worker management", () => {
     expect(h.manager.detail(created.workerID)?.status).toBe("waiting-for-tool")
     expect(h.activity.list().some((event) => event.kind === "orchestration.info")).toBe(true)
   })
+
+  it("pauses and resumes a running worker", async () => {
+    const h = await harness({ models, providers })
+    h.controller.noteModel(sessionID, ORCHESTRATOR)
+    const created = JSON.parse(await h.controller.delegate({ sessionID, task: "Long running" }))
+
+    // Pause a running worker
+    const paused = await h.controller.pauseWorker(created.workerID)
+    expect(paused).toBe(true)
+    expect(h.manager.detail(created.workerID)?.status).toBe("paused")
+    expect(h.activity.list().some((event) => event.kind === "worker.paused")).toBe(true)
+
+    // Pause again is idempotent
+    const pausedAgain = await h.controller.pauseWorker(created.workerID)
+    expect(pausedAgain).toBe(true)
+
+    // Resume a paused worker - it re-enters the queue and starts immediately if a slot is free
+    const resumed = await h.controller.resumeWorker(created.workerID)
+    expect(resumed).toBe(true)
+    const status = h.manager.detail(created.workerID)?.status
+    expect(["queued", "running"].includes(status ?? "")).toBe(true)
+    expect(h.activity.list().some((event) => event.kind === "worker.resumed")).toBe(true)
+
+    // Resume a non-paused worker returns false
+    const notResumed = await h.controller.resumeWorker(created.workerID)
+    expect(notResumed).toBe(false)
+
+    // Unknown worker returns false
+    const unknown = await h.controller.pauseWorker("unknown-worker")
+    expect(unknown).toBe(false)
+  })
+
+  it("cannot pause a queued or terminal worker", async () => {
+    const h = await harness({ models, providers, config: { orchestration: { maxWorkers: 1 } } })
+    h.controller.noteModel(sessionID, ORCHESTRATOR)
+    const first = JSON.parse(await h.controller.delegate({ sessionID, task: "First" }))
+    const second = JSON.parse(await h.controller.delegate({ sessionID, task: "Second" }))
+
+    // Queued worker cannot be paused
+    expect(await h.controller.pauseWorker(second.workerID)).toBe(false)
+    expect(h.manager.detail(second.workerID)?.status).toBe("queued")
+
+    // Completed worker cannot be paused
+    const firstSessionID = h.manager.detail(first.workerID)!.sessionID!
+    h.sessions.finish(firstSessionID, "done")
+    await h.manager.handleEvent({ type: "session.execution.succeeded", data: { sessionID: firstSessionID } })
+    expect(await h.controller.pauseWorker(first.workerID)).toBe(false)
+  })
+
+  it("replyFromWorker records activity and communication for worker-initiated messages", async () => {
+    const h = await harness({ models, providers })
+    h.controller.noteModel(sessionID, ORCHESTRATOR)
+    const created = JSON.parse(await h.controller.delegate({ sessionID, task: "Report status" }))
+
+    const result = await h.controller.replyFromWorker(created.workerID, "Progress on task", "status")
+    expect(JSON.parse(result)).toEqual({ workerID: created.workerID, accepted: true })
+
+    const activity = h.activity.list()
+    expect(activity.some((event) => event.kind === "orchestration.info" && event.workerID === created.workerID)).toBe(true)
+    expect(activity.some((event) => event.message.includes("Progress on task"))).toBe(true)
+
+    // Finding type produces collaboration.finding
+    await h.controller.replyFromWorker(created.workerID, "Found a bug", "finding")
+    expect(h.activity.list().some((event) => event.kind === "collaboration.finding")).toBe(true)
+  })
+
+  it("replyFromWorker rejects unknown worker", async () => {
+    const h = await harness({ models, providers })
+    await expect(h.controller.replyFromWorker("unknown-worker", "hello")).rejects.toThrow(/unknown worker/i)
+  })
 })

@@ -14,12 +14,21 @@ export type { CommunicationConfig, CommunicationSnapshot } from "../communicatio
 
 export type RoutingMode = "follow" | "automatic" | "custom" | "manual"
 
+export type OrchestratorMode = "automatic" | "manual" | "normal"
+
+export interface InterventionResult {
+  workerID: string
+  status: string
+  message: string
+}
+
 export type WorkerStatus =
   | "queued"
   | "initializing"
   | "running"
   | "waiting-for-tool"
   | "waiting-for-orchestrator"
+  | "paused"
   | "completed"
   | "failed"
   | "cancelled"
@@ -94,6 +103,8 @@ export type ActivityKind =
   | "model.selected"
   | "model.changed"
   | "worker.started"
+  | "worker.paused"
+  | "worker.resumed"
   | "tool.invoked"
   | "tool.finished"
   | "file.read"

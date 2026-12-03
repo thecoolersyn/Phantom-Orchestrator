@@ -19,18 +19,19 @@ import {
 } from "./dashboard/formatters.js"
 import { Phantom } from "./rpc.js"
 
-function Dashboard(props: { routeWorkerID?: string }) {
+function Dashboard(props: { sessionID?: string }) {
   const context = usePlugin()
   const [snapshot, setSnapshot] = createSignal<DashboardSnapshot | undefined>()
-  const [selected, setSelected] = createSignal<string | undefined>(props.routeWorkerID)
+  const [selected, setSelected] = createSignal<string | undefined>()
   const [detail, setDetail] = createSignal<WorkerDetail | undefined>()
   const [error, setError] = createSignal<string | undefined>()
 
   const rpc = () => context.client.rpc(Phantom)
 
-  // Monotonic request token: only the newest workerDetail response may update
-  // the panel. A late response for a previous selection must never win.
   let detailRequest = 0
+  // BUG-019: sequence snapshot loads so a slower earlier request can't apply
+  // a stale snapshot over a newer one.
+  let snapshotRequest = 0
 
   const clearSelection = () => {
     detailRequest++
@@ -54,23 +55,23 @@ function Dashboard(props: { routeWorkerID?: string }) {
   }
 
   const load = async () => {
+    const request = ++snapshotRequest
     try {
       const next = (await rpc().snapshot({})) as unknown as DashboardSnapshot
+      // Ignore out-of-order completions: only the latest request wins.
+      if (request !== snapshotRequest) return
       setSnapshot(next)
       setError(undefined)
       const current = selected()
-      // A worker that disappeared must not leave a stale detail panel behind.
       if (current && !next.workers.some((worker) => worker.workerID === current)) clearSelection()
     } catch (cause) {
+      if (request !== snapshotRequest) return
       setError(cause instanceof Error ? cause.message : String(cause))
     }
   }
 
-  // Route data from `/phantom <id>` arrives through the page render input and
-  // is forwarded here as a reactive prop. Handling it in an effect (instead of
-  // only in onMount) also covers re-navigation to this page with a new ID.
   createEffect(() => {
-    const workerID = props.routeWorkerID
+    const workerID = props.sessionID
     if (workerID) {
       setSelected(workerID)
       setDetail(undefined)
@@ -109,7 +110,7 @@ function Dashboard(props: { routeWorkerID?: string }) {
     <box flexDirection="column" padding={1} gap={1}>
       <box flexDirection="row" gap={2}>
         <text fg={fg()}>
-          {"PHANTOM ORCHESTRATOR — Unified Agent Dashboard"}
+          {"PHANTOM ORCHESTRATOR — Agent Dashboard"}
         </text>
         <Show when={error()}>
           <text fg="red">{`RPC error: ${error()}`}</text>
@@ -132,7 +133,7 @@ function Dashboard(props: { routeWorkerID?: string }) {
         <box flexDirection="row" gap={1}>
           <box width={68} flexDirection="column" gap={0}>
             <text fg={fg()}>
-              {"LIVE AGENT MONITOR (enter worker ID in /phantom <id> for detail)"}
+              {"LIVE AGENT MONITOR (select a worker for detail)"}
             </text>
             <text fg={dim()}>
               {"ID                 MODEL                   STATUS         TOKENS   COST     DURATION  PROGRESS"}
@@ -176,98 +177,98 @@ function Dashboard(props: { routeWorkerID?: string }) {
               )}
             </Show>
           </box>
-        </box>
 
-        <box flexDirection="column" gap={0}>
-          <text fg={fg()}>
-            {"LIVE ACTIVITY FEED (observable actions only — no hidden reasoning)"}
-          </text>
-          <For each={activity().slice(0, 40)} fallback={<text fg={dim()}>No activity recorded yet.</text>}>
-            {(event) => (
-              <box flexDirection="row" gap={1}>
-                <text fg={dim()}>{new Date(event.timestamp).toLocaleTimeString()}</text>
-                <text fg={fg()}>{`${event.workerID ?? "orchestrator"}  ${event.kind}: ${event.message}`}</text>
-              </box>
-            )}
-          </For>
-        </box>
+          <box flexDirection="column" gap={0}>
+            <text fg={fg()}>
+              {"LIVE ACTIVITY FEED (observable actions only — no hidden reasoning)"}
+            </text>
+            <For each={activity().slice(0, 40)} fallback={<text fg={dim()}>No activity recorded yet.</text>}>
+              {(event) => (
+                <box flexDirection="row" gap={1}>
+                  <text fg={dim()}>{new Date(event.timestamp).toLocaleTimeString()}</text>
+                  <text fg={fg()}>{`${event.workerID ?? "orchestrator"}  ${event.kind}: ${event.message}`}</text>
+                </box>
+              )}
+            </For>
+          </box>
 
-        <box flexDirection="column" gap={0}>
-          <text fg={fg()}>
-            {"USAGE BY MODEL"}
-          </text>
-          <For each={data()!.usage.perModel.slice(0, 12)} fallback={<text fg={dim()}>No model usage yet.</text>}>
-            {(entry) => (
-              <text fg={fg()}>
-                {`${entry.provider}/${entry.model}  requests=${entry.requests}  in=${entry.input}  out=${entry.output}  total=${entry.total}  cost=${formatMoney(entry.cost, entry.estimated)}`}
-              </text>
-            )}
-          </For>
-        </box>
-
-        <box flexDirection="column" gap={0}>
-          <text fg={fg()}>
-            {"AGENT COMMUNICATIONS"}
-          </text>
-          <Show when={comm()} fallback={<text fg={dim()}>No communication snapshot available.</text>}>
-            {(communications) => (
-              <box flexDirection="column" gap={0}>
-                <text fg={dim()}>
-                  {`${communications().enabled ? "ENABLED" : "DISABLED"}  ${communicationStatsLine(communications().stats)}`}
+          <box flexDirection="column" gap={0}>
+            <text fg={fg()}>
+              {"USAGE BY MODEL"}
+            </text>
+            <For each={data()!.usage.perModel.slice(0, 12)} fallback={<text fg={dim()}>No model usage yet.</text>}>
+              {(entry) => (
+                <text fg={fg()}>
+                  {`${entry.provider}/${entry.model}  requests=${entry.requests}  in=${entry.input}  out=${entry.output}  total=${entry.total}  cost=${formatMoney(entry.cost, entry.estimated)}`}
                 </text>
-                <box flexDirection="row" gap={2}>
-                  <box width={64} flexDirection="column" gap={0}>
-                    <text fg={dim()}>{"ACTIVE AGENTS (sent / received)"}</text>
-                    <For each={agentActivityLines(communications().stats)}>
-                      {(line) => <text fg={fg()}>{line}</text>}
-                    </For>
+              )}
+            </For>
+          </box>
 
-                    <text fg={dim()}>{"CHANNELS"}</text>
-                    <For each={communications().channels.slice(0, 6)} fallback={<text fg={dim()}>{"No channels yet."}</text>}>
-                      {(channel) => <text fg={fg()}>{channelLine(channel)}</text>}
-                    </For>
+          <box flexDirection="column" gap={0}>
+            <text fg={fg()}>
+              {"AGENT COMMUNICATIONS"}
+            </text>
+            <Show when={comm()} fallback={<text fg={dim()}>No communication snapshot available.</text>}>
+              {(communications) => (
+                <box flexDirection="column" gap={0}>
+                  <text fg={dim()}>
+                    {`${communications().enabled ? "ENABLED" : "DISABLED"}  ${communicationStatsLine(communications().stats)}`}
+                  </text>
+                  <box flexDirection="row" gap={2}>
+                    <box width={64} flexDirection="column" gap={0}>
+                      <text fg={dim()}>{"ACTIVE AGENTS (sent / received)"}</text>
+                      <For each={agentActivityLines(communications().stats)}>
+                        {(line) => <text fg={fg()}>{line}</text>}
+                      </For>
 
-                    <text fg={dim()}>{"CONVERSATIONS"}</text>
-                    <For each={communications().conversations.slice(0, 5)} fallback={<text fg={dim()}>{"None."}</text>}>
-                      {(conversation) => <text fg={fg()}>{conversationLine(conversation)}</text>}
-                    </For>
+                      <text fg={dim()}>{"CHANNELS"}</text>
+                      <For each={communications().channels.slice(0, 6)} fallback={<text fg={dim()}>{"No channels yet."}</text>}>
+                        {(channel) => <text fg={fg()}>{channelLine(channel)}</text>}
+                      </For>
 
-                    <text fg={dim()}>{"COMMUNICATION GRAPH (edges from conversations)"}</text>
-                    <For each={communicationGraphLines(communications().conversations)}>
-                      {(line) => <text fg={fg()}>{line}</text>}
-                    </For>
-                  </box>
+                      <text fg={dim()}>{"CONVERSATIONS"}</text>
+                      <For each={communications().conversations.slice(0, 5)} fallback={<text fg={dim()}>{"None."}</text>}>
+                        {(conversation) => <text fg={fg()}>{conversationLine(conversation)}</text>}
+                      </For>
 
-                  <box flexDirection="column" gap={0}>
-                    <text fg={dim()}>{"RECENT MESSAGES (time from→to type task status body)"}</text>
-                    <For each={communications().recentMessages.slice(0, 10)} fallback={<text fg={dim()}>{"No messages yet."}</text>}>
-                      {(message) => <text fg={deliveryStatusColor(message.status)}>{messageLine(message)}</text>}
-                    </For>
+                      <text fg={dim()}>{"COMMUNICATION GRAPH (edges from conversations)"}</text>
+                      <For each={communicationGraphLines(communications().conversations)}>
+                        {(line) => <text fg={fg()}>{line}</text>}
+                      </For>
+                    </box>
 
-                    <text fg={dim()}>{"UNANSWERED REQUESTS"}</text>
-                    <For each={communications().unansweredRequests.slice(0, 5)} fallback={<text fg={dim()}>{"None."}</text>}>
-                      {(message) => <text fg={messageTypeColor(message.type)}>{messageLine(message)}</text>}
-                    </For>
+                    <box flexDirection="column" gap={0}>
+                      <text fg={dim()}>{"RECENT MESSAGES (time from→to type task status body)"}</text>
+                      <For each={communications().recentMessages.slice(0, 10)} fallback={<text fg={dim()}>{"No messages yet."}</text>}>
+                        {(message) => <text fg={deliveryStatusColor(message.status)}>{messageLine(message)}</text>}
+                      </For>
 
-                    <text fg={dim()}>{"DISAGREEMENTS"}</text>
-                    <For each={communications().disagreements.slice(0, 5)} fallback={<text fg={dim()}>{"None."}</text>}>
-                      {(disagreement) => <text fg={fg()}>{disagreementLine(disagreement)}</text>}
-                    </For>
+                      <text fg={dim()}>{"UNANSWERED REQUESTS"}</text>
+                      <For each={communications().unansweredRequests.slice(0, 5)} fallback={<text fg={dim()}>{"None."}</text>}>
+                        {(message) => <text fg={messageTypeColor(message.type)}>{messageLine(message)}</text>}
+                      </For>
 
-                    <text fg={dim()}>{"SHARED FINDINGS"}</text>
-                    <For each={communications().findings.slice(0, 5)} fallback={<text fg={dim()}>{"None."}</text>}>
-                      {(finding) => <text fg={fg()}>{findingLine(finding)}</text>}
-                    </For>
+                      <text fg={dim()}>{"DISAGREEMENTS"}</text>
+                      <For each={communications().disagreements.slice(0, 5)} fallback={<text fg={dim()}>{"None."}</text>}>
+                        {(disagreement) => <text fg={fg()}>{disagreementLine(disagreement)}</text>}
+                      </For>
 
-                    <text fg={dim()}>{"FILE COORDINATION EVENTS"}</text>
-                    <For each={communications().fileEvents.slice(0, 5)} fallback={<text fg={dim()}>{"None."}</text>}>
-                      {(event) => <text fg={fg()}>{fileEventLine(event)}</text>}
-                    </For>
+                      <text fg={dim()}>{"SHARED FINDINGS"}</text>
+                      <For each={communications().findings.slice(0, 5)} fallback={<text fg={dim()}>{"None."}</text>}>
+                        {(finding) => <text fg={fg()}>{findingLine(finding)}</text>}
+                      </For>
+
+                      <text fg={dim()}>{"FILE COORDINATION EVENTS"}</text>
+                      <For each={communications().fileEvents.slice(0, 5)} fallback={<text fg={dim()}>{"None."}</text>}>
+                        {(event) => <text fg={fg()}>{fileEventLine(event)}</text>}
+                      </For>
+                    </box>
                   </box>
                 </box>
-              </box>
-            )}
-          </Show>
+              )}
+            </Show>
+          </box>
         </box>
       </Show>
     </box>
@@ -277,36 +278,35 @@ function Dashboard(props: { routeWorkerID?: string }) {
 export default Plugin.define({
   id: "phantom.dashboard",
   setup(context) {
-    const unregister = context.ui.router.register({
-      name: "phantom.dashboard",
-      // The router passes slash-command route data to `render` as `input.data`.
-      // `/phantom <id>` therefore becomes a reactive `routeWorkerID` prop that
-      // selects and loads that worker's detail in the dashboard.
+    // Dockable panel in the session.panel slot, appended after existing content.
+    // The panel receives PanelInput (sessionID, width, focused, etc.) and
+    // renders the Phantom Orchestrator dashboard without taking over the full screen.
+    const unregisterSlot = context.ui.slot({
+      append: "session.panel",
       render: (input) => (
-        <Dashboard
-          routeWorkerID={typeof input.data?.workerID === "string" ? input.data.workerID : undefined}
-        />
+        <Dashboard sessionID={input.sessionID} />
       ),
     })
 
+    // Keymap command to open/close the panel on demand.
     context.keymap.layer(() => ({
       mode: "global",
       commands: [
         {
-          id: "phantom.dashboard.open",
-          title: "Phantom Orchestrator: unified agent dashboard",
+          id: "phantom.dashboard.toggle",
+          title: "Phantom Orchestrator: toggle dashboard panel",
           group: "Phantom",
           palette: true,
-          slash: { name: "phantom", aliases: ["orchestrator", "agents"], arguments: true },
           run: (input?: string) => {
-            context.ui.router.navigate({ type: "plugin", name: "phantom.dashboard", data: input ? { workerID: input } : undefined })
+            context.ui.panel.open("phantom.dashboard", { presentation: "panel" })
           },
         },
       ],
-      bindings: ["phantom.dashboard.open"],
+      bindings: ["phantom.dashboard.toggle"],
     }))
 
-    const unregisterSlot = context.ui.slot({
+    // Status slot showing active worker count in the home footer.
+    const unregisterStatusSlot = context.ui.slot({
       append: "home.footer.status",
       render: () => {
         const [active, setActive] = createSignal(0)
@@ -314,8 +314,6 @@ export default Plugin.define({
           const refresh = async () => {
             try {
               const snapshot = (await context.client.rpc(Phantom).snapshot({})) as unknown as DashboardSnapshot
-              // The orchestrator itself is counted in snapshot.activeAgents; clamp
-              // so a zero/absent orchestrator can never show a negative footer.
               setActive(Math.max(0, snapshot.overview.activeAgents - 1))
             } catch {
               setActive(0)
@@ -330,8 +328,8 @@ export default Plugin.define({
     })
 
     return () => {
-      unregister()
       unregisterSlot()
+      unregisterStatusSlot()
     }
   },
 })

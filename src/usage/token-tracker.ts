@@ -34,7 +34,18 @@ function reconcileSnapshot(
   // The cumulative total is authoritative. A decreasing/out-of-order snapshot
   // is a regression: skip it *before* the caller commits the new baseline.
   const totalDelta = current.total - (previous?.total ?? 0)
-  if (!Number.isFinite(totalDelta) || totalDelta <= 0) return undefined
+  if (!Number.isFinite(totalDelta)) return undefined
+  if (totalDelta <= 0) {
+    // BUG-021: a pure reportedCost increase with no token change must not be
+    // dropped. Emit a zero-token record; only a reportedCost-only delta counts.
+    const reportedCostDelta = current.reportedCost - (previous?.reportedCost ?? 0)
+    if (reportedCostDelta > 0) {
+      const fields = {} as TokenFields
+      for (const field of TOKEN_FIELDS) fields[field] = 0
+      return { fields, total: 0 }
+    }
+    return undefined
+  }
 
   const raw = {} as TokenFields
   let positiveSum = 0
@@ -202,7 +213,15 @@ export class TokenTracker {
       total,
       reportedCost: estimate.source === "provider" ? estimate.usd : undefined,
       estimatedCost: estimate.estimated ? estimate.usd : undefined,
-      costSource: estimate.source === "provider" ? "provider" : estimate.source === "user-pricing" ? "user-pricing" : "catalog",
+      // BUG-013: don't mislabel an unknown-cost estimate as "catalog".
+      costSource:
+        estimate.source === "provider"
+          ? "provider"
+          : estimate.source === "user-pricing"
+            ? "user-pricing"
+            : estimate.source === "unknown"
+              ? "unknown"
+              : "catalog",
       estimated: estimate.estimated,
       kind,
     }
@@ -305,13 +324,17 @@ export class TokenTracker {
   }> {
     const groups = new Map<string, UsageTotals>()
     for (const record of this.records) {
-      const key = `${record.providerID ?? "unknown"}/${record.modelID ?? "unknown"}`
+      // BUG-011: use a NUL separator so model IDs containing "/" (e.g.
+      // "google/gemini-2.0-flash") are not truncated.
+      const key = `${record.providerID ?? "unknown"}\u0000${record.modelID ?? "unknown"}`
       const totals = groups.get(key) ?? emptyTotals()
       add(totals, record)
       groups.set(key, totals)
     }
     return [...groups.entries()].map(([key, totals]) => {
-      const [provider, model] = key.split("/")
+      const sep = key.indexOf("\u0000")
+      const provider = sep >= 0 ? key.slice(0, sep) : key
+      const model = sep >= 0 ? key.slice(sep + 1) : "unknown"
       return {
         model,
         provider,

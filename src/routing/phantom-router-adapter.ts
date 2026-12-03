@@ -9,6 +9,29 @@ export interface PhantomRouterProbe {
   reason: string
   candidates: ModelCandidate[]
   endpoint: string
+  /** Class of failure when `ok` is false, so callers can distinguish a
+   *  misconfiguration from a transiently unreachable endpoint. */
+  errorKind?: "disabled" | "not-configured" | "missing-credentials" | "unreachable" | "cancelled" | "other"
+}
+
+const CONNECTION_REFUSED = /econnrefused|connection refused/i
+const DNS_FAILURE = /enotfound|eai_again|could not be resolved|getaddrinfo/i
+const TIMEOUT_OR_RESET = /etimedout|econnreset|timed out|connection reset/i
+
+function classifyConnectionError(error: unknown): { kind: "unreachable" | "dns" | "timeout" | "other"; message: string } {
+  if (!(error instanceof Error)) return { kind: "other", message: "discovery failed" }
+  const code = (error as NodeJS.ErrnoException & { code?: string }).code
+  const message = error.message
+  if (code === "ECONNREFUSED" || CONNECTION_REFUSED.test(message)) {
+    return { kind: "unreachable", message: "connection refused" }
+  }
+  if (code === "ENOTFOUND" || code === "EAI_AGAIN" || DNS_FAILURE.test(message)) {
+    return { kind: "dns", message: "host could not be resolved" }
+  }
+  if (code === "ETIMEDOUT" || code === "ECONNRESET" || TIMEOUT_OR_RESET.test(message)) {
+    return { kind: "timeout", message: "request timed out or connection was reset" }
+  }
+  return { kind: "other", message: message.trim() || "discovery failed" }
 }
 
 /**
@@ -50,10 +73,10 @@ export class PhantomRouterAdapter {
   async probe(signal?: AbortSignal): Promise<PhantomRouterProbe> {
     const settings = this.config.models.phantomRouter
     if (!this.config.models.allowPhantomRouter || !settings.enabled) {
-      return { ok: false, reason: "Phantom Router adapter is disabled", candidates: [], endpoint: this.endpoint }
+      return { ok: false, reason: "Phantom Router adapter is disabled", candidates: [], endpoint: this.endpoint, errorKind: "disabled" }
     }
     if (!this.endpoint) {
-      return { ok: false, reason: "No Phantom Router baseURL configured", candidates: [], endpoint: "" }
+      return { ok: false, reason: "No Phantom Router baseURL configured", candidates: [], endpoint: "", errorKind: "not-configured" }
     }
     if (settings.apiKeyEnv && !this.env[settings.apiKeyEnv]) {
       return {
@@ -61,6 +84,7 @@ export class PhantomRouterAdapter {
         reason: `Phantom Router credential env var ${settings.apiKeyEnv} is not set`,
         candidates: [],
         endpoint: this.endpoint,
+        errorKind: "missing-credentials",
       }
     }
 
@@ -73,14 +97,14 @@ export class PhantomRouterAdapter {
     signal?.addEventListener("abort", forward, { once: true })
     try {
       if (controller.signal.aborted) {
-        return { ok: false, reason: "discovery cancelled", candidates: [], endpoint: this.endpoint }
+        return { ok: false, reason: "discovery cancelled", candidates: [], endpoint: this.endpoint, errorKind: "cancelled" }
       }
       const response = await this.fetchImpl(`${this.endpoint}${settings.modelsPath}`, {
         headers: this.headers(),
         signal: controller.signal,
       })
       if (!response.ok) {
-        return { ok: false, reason: `models discovery returned HTTP ${response.status}`, candidates: [], endpoint: this.endpoint }
+        return { ok: false, reason: `models discovery returned HTTP ${response.status}`, candidates: [], endpoint: this.endpoint, errorKind: "other" }
       }
       const payload = (await response.json()) as OpenAIModelResponse
       const models = Array.isArray(payload.data) ? payload.data : []
@@ -122,8 +146,25 @@ export class PhantomRouterAdapter {
         endpoint: this.endpoint,
       }
     } catch (error) {
-      const message = signal?.aborted ? "discovery cancelled" : error instanceof Error ? error.message : "discovery failed"
-      return { ok: false, reason: message, candidates: [], endpoint: this.endpoint }
+      if (signal?.aborted) {
+        return { ok: false, reason: "discovery cancelled", candidates: [], endpoint: this.endpoint, errorKind: "cancelled" }
+      }
+      const classified = classifyConnectionError(error)
+      const hint =
+        classified.kind === "unreachable"
+          ? `Is the service running at ${this.endpoint}?`
+          : classified.kind === "dns"
+            ? "Check the baseURL in your Phantom Router configuration."
+            : classified.kind === "timeout"
+              ? `Try increasing models.phantomRouter.timeoutMs (currently ${settings.timeoutMs}ms).`
+              : ""
+      return {
+        ok: false,
+        reason: `phantom router at ${this.endpoint} is not reachable: ${classified.message}${hint ? ` ${hint}` : ""}`.replace(/\s+/g, " ").trim(),
+        candidates: [],
+        endpoint: this.endpoint,
+        errorKind: "unreachable",
+      }
     } finally {
       clearTimeout(timeout)
       signal?.removeEventListener("abort", forward)

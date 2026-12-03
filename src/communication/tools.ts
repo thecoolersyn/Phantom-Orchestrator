@@ -159,7 +159,7 @@ export function createAgentCommunicationTools(deps: AgentToolDeps): ToolDefiniti
         const events = (input.files as string[]).map((path) =>
           deps.broker.recordFileEvent({ taskID, workerID, path, action: "claim", detail: input.body }),
         )
-        void deps.broker.send({ taskID, from: workerID, to: null, body: input.body ?? `Claiming ${input.files.join(", ")}`, type: "file_event", files: input.files })
+        void deps.broker.send({ taskID, from: workerID, to: null, body: input.body ?? `Claiming ${input.files.join(", ")}`, type: "file_event", files: input.files }).catch(() => undefined)
         return { events: events.map((event) => event.id) }
       },
     ),

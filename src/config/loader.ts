@@ -124,7 +124,16 @@ export async function loadConfig(env: LoaderEnvironment = {}): Promise<ConfigVal
     return result
   }
 
-  if (read.kind === "missing") return validateConfig(undefined)
+  if (read.kind === "missing") {
+    // BUG-010: create the config file with defaults on first load.
+    const result = validateConfig(undefined)
+    try {
+      await ensureConfigFile(env)
+    } catch (error) {
+      result.warnings.push(`could not create config file (${errorMessage(error)}); using defaults`)
+    }
+    return result
+  }
 
   const raw = read.value
   const migrated = migrateConfig(raw)
